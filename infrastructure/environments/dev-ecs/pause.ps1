@@ -43,6 +43,10 @@ function Invoke-Checked([string]$what) {
 
 $region = Get-TfVar "region"
 
+if ((Get-TfVar "single_box") -eq "true") {
+    throw "single_box = true: there is no ALB/ECS/RDS to remove. The box stops itself when idle; to stop it now run: aws ec2 stop-instances --instance-ids (terraform output -raw livekit_instance_id)"
+}
+
 if ((Get-TfVar "paused") -eq "true") {
     $snap = Get-TfVar "rds_restore_snapshot_identifier"
     Write-Host "terraform.tfvars already has paused = true; re-running teardown (snapshot: $snap)." -ForegroundColor Yellow

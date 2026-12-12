@@ -14,6 +14,9 @@ Set-Location $PSScriptRoot
 $tfvars = Join-Path $PSScriptRoot "terraform.tfvars"
 
 $lines = @(Get-Content $tfvars)
+if ($lines -match '^single_box\s*=\s*true') {
+    throw "single_box = true: resume.ps1 is for the ECS layout. Start the box with its wake link (terraform output -raw single_box_wake_url)."
+}
 if (-not ($lines -match '^paused\s*=\s*true')) {
     throw "terraform.tfvars does not have paused = true; nothing to resume."
 }

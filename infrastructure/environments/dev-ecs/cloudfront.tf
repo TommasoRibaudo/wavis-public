@@ -37,17 +37,18 @@ resource "aws_cloudfront_distribution" "backend" {
     }
   }
 
-  # While paused the ALB is gone, so the default origin points at the (stopped)
-  # LiveKit host instead. Requests fail fast with a 5xx, but the distribution --
-  # and its *.cloudfront.net domain baked into shipped clients -- survives.
+  # ECS mode: the ALB. Single box: the backend on the box's port 3000. Paused:
+  # the (stopped) LiveKit host, so requests fail fast with a 5xx while the
+  # distribution -- and its *.cloudfront.net domain baked into shipped
+  # clients -- survives.
   origin {
     domain_name         = local.active ? aws_lb.backend[0].dns_name : local.livekit_eip_hostname
     origin_id           = local.backend_origin_id
-    connection_attempts = local.active ? 3 : 1
-    connection_timeout  = local.active ? 10 : 2
+    connection_attempts = local.active || var.single_box ? 3 : 1
+    connection_timeout  = local.active || var.single_box ? 10 : 2
 
     custom_origin_config {
-      http_port                = 80
+      http_port                = var.single_box ? var.backend_container_port : 80
       https_port               = 443
       origin_protocol_policy   = "http-only"
       origin_ssl_protocols     = ["TLSv1.2"]

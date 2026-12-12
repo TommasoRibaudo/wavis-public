@@ -6,6 +6,14 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 5.0"
     }
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.4"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
   }
 }
 
@@ -65,8 +73,8 @@ locals {
     ManagedBy   = "terraform"
   }
 
-  # false while the environment is paused (see var.paused).
-  active = !var.paused
+  # true when the ALB + ECS + RDS tier exists: not paused, not single box.
+  active = !var.paused && !var.single_box
 
   ssm_prefix  = "/${local.project}/${local.env}"
   use_route53 = var.route53_hosted_zone_id != ""
@@ -89,8 +97,9 @@ locals {
     LLM_RATE_LIMIT_MAX                = "5"
     LLM_RATE_LIMIT_WINDOW_SECS        = "86400"
     BUG_REPORT_LLM_MODEL              = "claude-sonnet-4-20250514"
-    LIVEKIT_HOST                      = "ws://${aws_eip.livekit.public_ip}:7880"
-    LIVEKIT_PUBLIC_HOST               = "wss://${aws_cloudfront_distribution.backend.domain_name}"
+    # Single box: backend and LiveKit share the host network namespace.
+    LIVEKIT_HOST        = var.single_box ? "ws://127.0.0.1:7880" : "ws://${aws_eip.livekit.public_ip}:7880"
+    LIVEKIT_PUBLIC_HOST = "wss://${aws_cloudfront_distribution.backend.domain_name}"
     # TURN configuration intentionally absent in dev-ecs.
     #
     # The backend's HMAC-SHA1 issuer (wavis-backend/src/voice/turn_cred.rs)
@@ -167,6 +176,15 @@ locals {
   backend_certificate_arn = var.backend_enable_https ? (
     var.backend_certificate_arn != "" ? var.backend_certificate_arn : aws_acm_certificate.backend[0].arn
   ) : ""
+  # Non-secret backend env for the single box, from the same local.config the
+  # ECS task uses. Kept in one Terraform-owned SSM param (aws_ssm_parameter.
+  # single_box_env) because the per-key /wavis/dev config params ignore value
+  # changes and can be stale.
+  # Lives outside ssm_prefix so deploy/fetch-ssm-env.sh (recursive over
+  # ssm_prefix) does not pick it up as a key.
+  single_box_env_param = "/${local.project}/${local.env}-single-box/backend.env"
+  single_box_env       = join("\n", [for key, value in local.config : "${key}=${value}"])
+
   livekit_instance_id           = var.create_livekit_instance ? aws_instance.livekit[0].id : data.aws_instance.livekit[0].id
   livekit_public_ip             = aws_eip.livekit.public_ip
   livekit_eip_hostname          = "ec2-${replace(aws_eip.livekit.public_ip, ".", "-")}.${var.region}.compute.amazonaws.com"

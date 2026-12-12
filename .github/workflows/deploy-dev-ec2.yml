@@ -33,6 +33,11 @@ env:
   ECS_SERVICE: wavis-dev-backend
   CONTAINER_NAME: wavis-backend
   HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+  # 'single_box' = backend runs on the LiveKit instance (dev-ecs single_box.tf):
+  # ECS steps are skipped and the box is updated over SSM instead.
+  SINGLE_BOX: ${{ vars.WAVIS_DEV_TOPOLOGY == 'single_box' }}
+  BOX_INSTANCE_ID: ${{ vars.LIVEKIT_INSTANCE_ID }}
+  BOX_IMAGE_TAG_PARAM: /wavis/dev-single-box/BACKEND_IMAGE_TAG
 
 jobs:
   # ── Stage 1: Pre-deploy CI gate ─────────────────────────────────────────
@@ -71,6 +76,10 @@ jobs:
       # 'true' once update-service has run — rollback is only meaningful
       # after the service was actually repointed at the new task definition.
       service_updated: ${{ steps.update_service.outputs.updated }}
+      # Single box: image tag (= commit SHA) live before this deploy, and
+      # whether the box was running (a stopped box picks up the tag at boot).
+      previous_box_tag: ${{ steps.box_tag.outputs.previous }}
+      box_running: ${{ steps.box_state.outputs.running }}
 
     steps:
       - name: Checkout
@@ -109,6 +118,7 @@ jobs:
 
       - name: Capture current task definition ARN
         id: capture_taskdef
+        if: env.SINGLE_BOX != 'true'
         run: |
           ARN=$(aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
@@ -130,7 +140,35 @@ jobs:
           docker push "$ECR_REPOSITORY:$IMAGE_SHA_TAG"
           echo "image=$ECR_REPOSITORY:$IMAGE_SHA_TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Publish image tag for the single box
+        id: box_tag
+        if: env.SINGLE_BOX == 'true'
+        run: |
+          set -euo pipefail
+          PREVIOUS=$(aws ssm get-parameter --name "$BOX_IMAGE_TAG_PARAM" --query Parameter.Value --output text)
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          aws ssm put-parameter --name "$BOX_IMAGE_TAG_PARAM" --value "$GITHUB_SHA" --overwrite > /dev/null
+
+      - name: Check whether the single box is running
+        id: box_state
+        if: env.SINGLE_BOX == 'true'
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$BOX_INSTANCE_ID"
+          STATE=$(aws ec2 describe-instances --instance-ids "$BOX_INSTANCE_ID" --query 'Reservations[0].Instances[0].State.Name' --output text)
+          echo "running=$([ "$STATE" = running ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          [ "$STATE" = running ] || echo "Box is $STATE; it will start on $GITHUB_SHA at its next boot."
+
+      - name: Deploy to the single box
+        if: env.SINGLE_BOX == 'true' && steps.box_state.outputs.running == 'true'
+        run: bash deploy/ci-run-on-box.sh "$BOX_INSTANCE_ID" "$GITHUB_SHA"
+
+      - name: Single box health check
+        if: env.SINGLE_BOX == 'true' && steps.box_state.outputs.running == 'true'
+        run: curl --fail --silent --show-error --max-time 15 "$HEALTHCHECK_URL"
+
       - name: Render ECS task definition
+        if: env.SINGLE_BOX != 'true'
         env:
           IMAGE_URI: ${{ steps.image.outputs.image }}
         run: |
@@ -157,6 +195,7 @@ jobs:
 
       - name: Register ECS task definition
         id: register
+        if: env.SINGLE_BOX != 'true'
         run: |
           set -euo pipefail
           TASKDEF_ARN=$(
@@ -169,6 +208,7 @@ jobs:
 
       - name: Update ECS service
         id: update_service
+        if: env.SINGLE_BOX != 'true'
         run: |
           set -euo pipefail
           aws ecs update-service \
@@ -180,6 +220,7 @@ jobs:
           echo "updated=true" >> "$GITHUB_OUTPUT"
 
       - name: Wait for ECS stability
+        if: env.SINGLE_BOX != 'true'
         run: |
           set -euo pipefail
           aws ecs wait services-stable \
@@ -187,6 +228,7 @@ jobs:
             --services "$ECS_SERVICE"
 
       - name: Health check
+        if: env.SINGLE_BOX != 'true'
         run: |
           set -euo pipefail
           curl --fail --silent --show-error --max-time 15 "$HEALTHCHECK_URL"
@@ -206,7 +248,8 @@ jobs:
     name: Deploy LiveKit (SSM)
     runs-on: ubuntu-latest
     needs: [ci-gate]
-    if: ${{ vars.LIVEKIT_INSTANCE_ID != '' && vars.LIVEKIT_DEPLOY_ROLE_ARN != '' }}
+    # Single box: LiveKit is (re)started by the backend deploy job instead.
+    if: ${{ vars.LIVEKIT_INSTANCE_ID != '' && vars.LIVEKIT_DEPLOY_ROLE_ARN != '' && vars.WAVIS_DEV_TOPOLOGY != 'single_box' }}
 
     steps:
       - name: Mask LiveKit deploy values
@@ -310,7 +353,8 @@ jobs:
     needs: [deploy, deploy-livekit]
     # Run smoke even when deploy-livekit is skipped (no instance configured)
     # but not when it failed.
-    if: ${{ always() && needs.deploy.result == 'success' && (needs.deploy-livekit.result == 'success' || needs.deploy-livekit.result == 'skipped') }}
+    # A stopped single box was not deployed to, so there is nothing to smoke.
+    if: ${{ always() && needs.deploy.result == 'success' && (needs.deploy-livekit.result == 'success' || needs.deploy-livekit.result == 'skipped') && (vars.WAVIS_DEV_TOPOLOGY != 'single_box' || needs.deploy.outputs.box_running == 'true') }}
     runs-on: ubuntu-latest
 
     steps:
@@ -417,3 +461,37 @@ jobs:
             --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE"
           echo "Rollback complete."
+
+  # ── Stage 4b: Rollback (single box) ──────────────────────────────────────
+  # Image tags are commit SHAs, so the previous tag is also the commit whose
+  # compose file and scripts match it: put it back and re-run the box deploy.
+  rollback-single-box:
+    name: Rollback single box to previous image
+    needs: [deploy, smoke]
+    if: >-
+      always() &&
+      vars.WAVIS_DEV_TOPOLOGY == 'single_box' &&
+      needs.deploy.outputs.box_running == 'true' &&
+      needs.deploy.outputs.previous_box_tag != '' &&
+      (needs.smoke.result == 'failure' || needs.deploy.result == 'failure')
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Roll back
+        env:
+          PREVIOUS_TAG: ${{ needs.deploy.outputs.previous_box_tag }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$BOX_INSTANCE_ID"
+          aws ssm put-parameter --name "$BOX_IMAGE_TAG_PARAM" --value "$PREVIOUS_TAG" --overwrite > /dev/null
+          bash deploy/ci-run-on-box.sh "$BOX_INSTANCE_ID" "$PREVIOUS_TAG"
+          echo "Rolled back to $PREVIOUS_TAG."

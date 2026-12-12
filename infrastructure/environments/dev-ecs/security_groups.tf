@@ -124,8 +124,10 @@ resource "aws_security_group" "livekit" {
   }
 }
 
+# Single box: 7880 is reachable only from CloudFront (aws_security_group.
+# single_box_origin in single_box.tf); the backend talks to LiveKit on loopback.
 resource "aws_vpc_security_group_ingress_rule" "livekit_http" {
-  count = var.create_livekit_instance ? 1 : 0
+  count = var.create_livekit_instance && !var.single_box ? 1 : 0
 
   security_group_id = aws_security_group.livekit[0].id
   cidr_ipv4         = "0.0.0.0/0"

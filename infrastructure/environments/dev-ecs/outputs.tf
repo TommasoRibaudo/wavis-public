@@ -121,3 +121,13 @@ output "github_livekit_deploy_role_arn" {
 output "github_backend_deploy_role_arn" {
   value = aws_iam_role.github_backend_deploy.arn
 }
+
+output "single_box_wake_url" {
+  description = "Bookmark for the group: starts the single box when it has stopped itself. Contains the wake token."
+  value       = var.single_box ? "${aws_lambda_function_url.wake[0].function_url}?t=${random_password.wake_token[0].result}" : null
+  sensitive   = true
+}
+
+output "single_box_backup_bucket" {
+  value = one(aws_s3_bucket.single_box_backups[*].bucket)
+}
