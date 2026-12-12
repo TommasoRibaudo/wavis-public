@@ -307,3 +307,30 @@ variable "enable_waf" {
   type        = bool
   default     = true
 }
+
+# ── Pause / resume ──────────────────────────────────────────────────
+# See pause.sh / resume.sh and README "Pausing the environment".
+
+variable "paused" {
+  description = "When true, the always-on compute and data tier (ALB, ECS service and task definition, RDS) is removed. CloudFront, VPC, IAM, SSM, ECR, the LiveKit EIP and the LiveKit instance (stopped) are kept so the public URL and secrets survive."
+  type        = bool
+  default     = false
+}
+
+variable "deletion_protection_enabled" {
+  description = "Deletion protection on the ALB and RDS. pause.sh flips this off for one apply before removing them; leave true otherwise."
+  type        = bool
+  default     = true
+}
+
+variable "rds_final_snapshot_identifier" {
+  description = "Override for the RDS final snapshot name taken on delete. Empty uses <identifier>-final. pause.sh passes a dated name so repeated pauses don't collide."
+  type        = string
+  default     = ""
+}
+
+variable "rds_restore_snapshot_identifier" {
+  description = "When set, a newly created RDS instance is restored from this snapshot. Written by pause.sh; ignored on an existing instance."
+  type        = string
+  default     = ""
+}

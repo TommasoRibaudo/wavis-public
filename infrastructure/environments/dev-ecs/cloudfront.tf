@@ -37,9 +37,14 @@ resource "aws_cloudfront_distribution" "backend" {
     }
   }
 
+  # While paused the ALB is gone, so the default origin points at the (stopped)
+  # LiveKit host instead. Requests fail fast with a 5xx, but the distribution --
+  # and its *.cloudfront.net domain baked into shipped clients -- survives.
   origin {
-    domain_name = aws_lb.backend.dns_name
-    origin_id   = local.backend_origin_id
+    domain_name         = local.active ? aws_lb.backend[0].dns_name : local.livekit_eip_hostname
+    origin_id           = local.backend_origin_id
+    connection_attempts = local.active ? 3 : 1
+    connection_timeout  = local.active ? 10 : 2
 
     custom_origin_config {
       http_port                = 80

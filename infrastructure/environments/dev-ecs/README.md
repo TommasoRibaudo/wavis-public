@@ -90,6 +90,7 @@ The CloudWatch dashboard name is also exported from Terraform as:
 - `rds.tf` — managed PostgreSQL
 - `ssm.tf` — config and secret parameters
 - `outputs.tf` — IDs, endpoints, and the CloudWatch dashboard name
+- `pause.ps1` / `resume.ps1` — pause and resume the environment (see below)
 
 ## Usage
 
@@ -100,6 +101,33 @@ terraform init
 terraform plan
 terraform apply
 ```
+
+## Pausing the Environment
+
+`paused = true` in `terraform.tfvars` removes the always-on cost (ALB, ECS
+service + task definition, RDS, and the alarms/dashboard that reference them)
+while keeping everything that is free or hard to recreate:
+
+- the CloudFront distribution — its `*.cloudfront.net` domain is baked into
+  shipped GUI builds via `VITE_DEFAULT_SERVER_URL`; while paused its default
+  origin points at the stopped LiveKit host, so requests fail fast with a 5xx
+- the LiveKit EIP (same public IP on resume) and the LiveKit instance, stopped
+- VPC, security groups, IAM/OIDC roles, SSM parameters, ECR images, ECS cluster
+
+Don't flip the variable by hand — use the scripts:
+
+```powershell
+.\pause.ps1    # backs up SSM to ~\wavis-backups, disables deletion protection,
+               # destroys with a dated RDS final snapshot, stops LiveKit, and
+               # records paused / backend_image_tag / rds_restore_snapshot_identifier
+.\resume.ps1   # paused = false + apply: restores RDS from that snapshot and
+               # recreates the ALB/ECS service on the image running at pause time
+```
+
+Both run interactive `terraform apply`, so review each plan. While paused, the
+backend deploy workflow fails (no ECS service) and `rds_restore_snapshot_identifier`
+is ignored on an existing database (`lifecycle.ignore_changes`). Delete old
+`*-final-*` RDS snapshots once a resume is verified.
 
 ## Notes
 

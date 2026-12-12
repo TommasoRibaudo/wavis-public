@@ -65,6 +65,9 @@ locals {
     ManagedBy   = "terraform"
   }
 
+  # false while the environment is paused (see var.paused).
+  active = !var.paused
+
   ssm_prefix  = "/${local.project}/${local.env}"
   use_route53 = var.route53_hosted_zone_id != ""
 
