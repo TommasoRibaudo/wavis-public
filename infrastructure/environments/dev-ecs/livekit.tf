@@ -135,8 +135,25 @@ resource "aws_instance" "livekit" {
   instance_type               = var.livekit_instance_type
   subnet_id                   = values(aws_subnet.public)[0].id
   iam_instance_profile        = aws_iam_instance_profile.livekit[0].name
-  vpc_security_group_ids      = [aws_security_group.livekit[0].id]
+  vpc_security_group_ids      = concat([aws_security_group.livekit[0].id], values(aws_security_group.single_box_origin)[*].id)
   associate_public_ip_address = true
+
+  # Never pay for burst credits: a voice SFU for a few people stays well under
+  # the baseline, and "unlimited" can bill surprise surplus credits.
+  credit_specification {
+    cpu_credits = "standard"
+  }
+
+  dynamic "instance_market_options" {
+    for_each = var.single_box && var.single_box_spot ? [1] : []
+    content {
+      market_type = "spot"
+      spot_options {
+        spot_instance_type             = "persistent"
+        instance_interruption_behavior = "stop"
+      }
+    }
+  }
 
   root_block_device {
     volume_size           = var.livekit_root_volume_size
@@ -154,7 +171,45 @@ resource "aws_instance" "livekit" {
     http_endpoint = "enabled"
   }
 
-  user_data = <<-EOF
+  # Only read at first launch (ignore_changes below).
+  user_data = var.single_box ? local.single_box_user_data : local.livekit_user_data
+
+  tags = merge(local.tags, {
+    Name = "${local.project}-livekit-${local.env}"
+  })
+
+  # The box pulls its image and config at first boot.
+  depends_on = [aws_iam_role_policy.single_box]
+
+  lifecycle {
+    prevent_destroy = true
+    ignore_changes = [
+      ami,
+      user_data,
+      user_data_base64,
+    ]
+  }
+}
+
+locals {
+  # Single box: install Docker + pinned Compose, clone the (public) repo and
+  # hand over to deploy/single-box-bootstrap.sh, which installs the systemd
+  # units that start the stack at every boot.
+  single_box_user_data = <<-EOF
+    #!/usr/bin/env bash
+    set -euxo pipefail
+    dnf install -y docker git
+    systemctl enable --now docker
+    mkdir -p /usr/local/lib/docker/cli-plugins
+    curl -fsSL -o /tmp/docker-compose https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64
+    echo "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359  /tmp/docker-compose" | sha256sum -c -
+    install -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
+    git clone --branch dev https://github.com/TommasoRibaudo/wavis-public.git /opt/wavis
+    bash /opt/wavis/deploy/single-box-bootstrap.sh
+    systemctl start --no-block wavis-box.service
+  EOF
+
+  livekit_user_data = <<-EOF
     #!/usr/bin/env bash
     set -euxo pipefail
 
@@ -174,17 +229,4 @@ resource "aws_instance" "livekit" {
     mkdir -p /home/ec2-user/wavis
     chown -R ec2-user:ec2-user /home/ec2-user/wavis || true
   EOF
-
-  tags = merge(local.tags, {
-    Name = "${local.project}-livekit-${local.env}"
-  })
-
-  lifecycle {
-    prevent_destroy = true
-    ignore_changes = [
-      ami,
-      user_data,
-      user_data_base64,
-    ]
-  }
 }

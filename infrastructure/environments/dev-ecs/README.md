@@ -90,6 +90,7 @@ The CloudWatch dashboard name is also exported from Terraform as:
 - `rds.tf` — managed PostgreSQL
 - `ssm.tf` — config and secret parameters
 - `outputs.tf` — IDs, endpoints, and the CloudWatch dashboard name
+- `pause.ps1` / `resume.ps1` — pause and resume the environment (see below)
 
 ## Usage
 
@@ -100,6 +101,71 @@ terraform init
 terraform plan
 terraform apply
 ```
+
+## Pausing the Environment
+
+`paused = true` in `terraform.tfvars` removes the always-on cost (ALB, ECS
+service + task definition, RDS, and the alarms/dashboard that reference them)
+while keeping everything that is free or hard to recreate:
+
+- the CloudFront distribution — its `*.cloudfront.net` domain is baked into
+  shipped GUI builds via `VITE_DEFAULT_SERVER_URL`; while paused its default
+  origin points at the stopped LiveKit host, so requests fail fast with a 5xx
+- the LiveKit EIP (same public IP on resume) and the LiveKit instance, stopped
+- VPC, security groups, IAM/OIDC roles, SSM parameters, ECR images, ECS cluster
+
+Don't flip the variable by hand — use the scripts:
+
+```powershell
+.\pause.ps1    # backs up SSM to ~\wavis-backups, disables deletion protection,
+               # destroys with a dated RDS final snapshot, stops LiveKit, and
+               # records paused / backend_image_tag / rds_restore_snapshot_identifier
+.\resume.ps1   # paused = false + apply: restores RDS from that snapshot and
+               # recreates the ALB/ECS service on the image running at pause time
+```
+
+Both run interactive `terraform apply`, so review each plan. While paused, the
+backend deploy workflow fails (no ECS service) and `rds_restore_snapshot_identifier`
+is ignored on an existing database (`lifecycle.ignore_changes`). Delete old
+`*-final-*` RDS snapshots once a resume is verified.
+
+## Single Box (cheapest layout, one small group)
+
+`single_box = true` replaces the ALB, ECS service and RDS with one EC2 instance
+running backend + LiveKit + Postgres + Redis (`single_box.tf`,
+`deploy/docker-compose.single-box.yml`). It costs about $7–11 a month and keeps
+the same CloudFront URL, so shipped clients need no new build.
+
+- **Instance**: the `aws_instance.livekit` resource (`create_livekit_instance =
+  true`), a persistent Spot `t3a.small` (`single_box_spot`) that *stops* on
+  interruption. It uses standard CPU credits, so it never bills burst.
+- **Access**: TCP 3000 and 7880 accept traffic only from CloudFront's
+  origin-facing prefix list. Media ports (7881, 3478, 30000–40000/udp,
+  51000–51100/udp) are open, as LiveKit requires. Postgres and Redis listen on
+  loopback only. There is no SSH; use SSM Session Manager.
+- **Boot**: user_data installs Docker and a pinned, checksummed Compose, clones
+  `dev`, and runs `deploy/single-box-bootstrap.sh`. Its systemd units run
+  `deploy/single-box-up.sh` at every boot, which renders SSM into
+  `/etc/wavis/*.env` (0600), pulls the image tag stored in
+  `/wavis/dev-single-box/BACKEND_IMAGE_TAG` and starts the stack.
+- **Config**: backend env comes from `local.config` through the Terraform-owned
+  `/wavis/dev-single-box/backend.env`. Secrets still come from `/wavis/dev/*`.
+- **Idle stop**: `deploy/single-box-idle-stop.sh` runs every 5 minutes. After
+  `idle_stop_minutes` with no LiveKit signaling connection on :7880 (nobody in
+  a call), it dumps Postgres to S3 and stops the instance.
+- **Wake link**: `terraform output -raw single_box_wake_url` is a Lambda URL
+  that starts the box. Give it to the group. Without the token it returns 404.
+- **Backups**: a nightly `pg_dump` plus one on every idle stop go to the
+  `single_box_backup_bucket` output, which keeps them for 14 days.
+- **Deploys**: set the repo variable `WAVIS_DEV_TOPOLOGY=single_box` and
+  `LIVEKIT_INSTANCE_ID` to the box. `deploy-dev-ec2.yml` then pushes the image,
+  writes the tag to SSM and, if the box is running, re-runs
+  `single-box-up.sh` on it over SSM (with rollback on smoke failure). A stopped
+  box picks the new tag up at its next boot.
+- **Budget**: setting `alert_email` adds an AWS Budget on `Project=wavis`
+  (`monthly_budget_usd`).
+
+`pause.ps1` / `resume.ps1` refuse to run in this mode.
 
 ## Notes
 

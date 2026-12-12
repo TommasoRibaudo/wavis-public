@@ -1,0 +1,81 @@
+# Single-box Wavis: backend + LiveKit + Postgres + Redis on one EC2 instance.
+# Started by deploy/single-box-up.sh (systemd unit wavis-box.service); see
+# infrastructure/environments/dev-ecs/single_box.tf.
+#
+# Only CloudFront can reach :3000 and :7880 (security groups); Postgres and
+# Redis listen on loopback only. LiveKit and the backend use host networking
+# (LiveKit needs it for its TURN relay range, see docker-compose.livekit.yml),
+# so they reach Postgres/Redis on 127.0.0.1.
+#
+# Env files are rendered by single-box-up.sh into /etc/wavis (root, 0600):
+#   secrets.env  - every /wavis/dev SSM param (deploy/fetch-ssm-env.sh)
+#   box.env      - Terraform-owned backend config, overrides stale SSM copies
+
+services:
+  postgres:
+    container_name: wavis-postgres
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: wavis
+      POSTGRES_DB: wavis
+      POSTGRES_PASSWORD: ${RDS_MASTER_PASSWORD:?RDS_MASTER_PASSWORD missing}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - wavis-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wavis"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    container_name: wavis-livekit-redis
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    restart: unless-stopped
+
+  livekit:
+    container_name: wavis-livekit
+    image: livekit/livekit-server:v1.9.3
+    network_mode: host
+    entrypoint: ["/livekit-server"]
+    command: ["--config", "/etc/livekit.yaml"]
+    depends_on:
+      - redis
+    volumes:
+      - /etc/wavis/livekit.rendered.yaml:/etc/livekit.yaml:ro
+    restart: unless-stopped
+
+  wavis-backend:
+    container_name: wavis-backend
+    image: ${BOX_ECR_REPOSITORY:?BOX_ECR_REPOSITORY missing}:${BACKEND_IMAGE_TAG:?BACKEND_IMAGE_TAG missing}
+    network_mode: host
+    env_file:
+      - /etc/wavis/secrets.env
+      - /etc/wavis/box.env
+    environment:
+      DATABASE_URL: postgres://wavis:${RDS_MASTER_PASSWORD}@127.0.0.1:5432/wavis
+    depends_on:
+      postgres:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:3000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "3"
+    restart: unless-stopped
+
+volumes:
+  wavis-pgdata:

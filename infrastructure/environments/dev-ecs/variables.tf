@@ -307,3 +307,59 @@ variable "enable_waf" {
   type        = bool
   default     = true
 }
+
+# ── Pause / resume ──────────────────────────────────────────────────
+# See pause.sh / resume.sh and README "Pausing the environment".
+
+variable "paused" {
+  description = "When true, the always-on compute and data tier (ALB, ECS service and task definition, RDS) is removed. CloudFront, VPC, IAM, SSM, ECR, the LiveKit EIP and the LiveKit instance (stopped) are kept so the public URL and secrets survive."
+  type        = bool
+  default     = false
+}
+
+variable "deletion_protection_enabled" {
+  description = "Deletion protection on the ALB and RDS. pause.sh flips this off for one apply before removing them; leave true otherwise."
+  type        = bool
+  default     = true
+}
+
+variable "rds_final_snapshot_identifier" {
+  description = "Override for the RDS final snapshot name taken on delete. Empty uses <identifier>-final. pause.sh passes a dated name so repeated pauses don't collide."
+  type        = string
+  default     = ""
+}
+
+variable "rds_restore_snapshot_identifier" {
+  description = "When set, a newly created RDS instance is restored from this snapshot. Written by pause.sh; ignored on an existing instance."
+  type        = string
+  default     = ""
+}
+
+# ── Single box ──────────────────────────────────────────────────────
+# One EC2 instance runs backend + LiveKit + Postgres + Redis (see
+# single_box.tf and deploy/docker-compose.single-box.yml). Replaces the ALB,
+# ECS service and RDS for a single small group. CloudFront is unchanged.
+
+variable "single_box" {
+  description = "Run everything on the LiveKit instance instead of ALB + ECS + RDS. Requires create_livekit_instance = true."
+  type        = bool
+  default     = false
+}
+
+variable "single_box_spot" {
+  description = "Run the single box as a persistent Spot instance that stops (not terminates) on interruption. About 70% cheaper; an interruption drops the call until the box is started again."
+  type        = bool
+  default     = true
+}
+
+variable "idle_stop_minutes" {
+  description = "The single box stops itself after this many minutes with nobody in a LiveKit room. 0 disables idle stop."
+  type        = number
+  default     = 30
+}
+
+variable "monthly_budget_usd" {
+  description = "AWS Budget on Project=wavis spend. Emails alert_email at 80% actual and 100% forecast. Skipped when alert_email is empty."
+  type        = number
+  default     = 15
+}
