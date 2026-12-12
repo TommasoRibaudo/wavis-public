@@ -26,6 +26,17 @@ ignore = [
     # `rand` <0.9.3 unsoundness requires a custom logger that calls rand::rng/thread_rng.
     # Remaining transitive rand 0.8 users are pinned by upstream crates such as webrtc/sqlx.
     "RUSTSEC-2026-0097",
+    # `chrono` unmaintained, no successor release. Direct dep of wavis-backend and
+    # transitive via sqlx/livekit; replacing it is a separate refactor.
+    "RUSTSEC-2026-0543",
+    # `crypto-bigint` 0.5 timing variability; fixed only in the 0.7 series. Pulled in
+    # via elliptic-curve 0.13 by livekit-api's jsonwebtoken 10 and webrtc-dtls 0.10.
+    # The backend signs its own tokens with HMAC (jsonwebtoken 9). Needs upstream bumps.
+    "RUSTSEC-2026-0387",
+    # `curve25519-dalek` 4.x bug is in the AVX-512 (IFMA) backend, which its build.rs
+    # only compiles on nightly. We build on stable (rust-toolchain.toml), so the
+    # affected code is never compiled. Fixed in 5.1, which upstream has not adopted.
+    "RUSTSEC-2026-0620",
 ]
 
 # --- Licenses -------------------------------------------------------------
