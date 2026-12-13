@@ -153,6 +153,38 @@ resource "aws_s3_bucket_policy" "single_box_backups" {
 
 # ---------- Instance permissions ----------
 
+locals {
+  # What the stack on any single box needs: its config, the backend image and
+  # the backup bucket. Shared by the EC2 box (below) and the Lightsail box
+  # (lightsail_box.tf).
+  single_box_access_statements = [
+    {
+      Sid      = "ReadBoxConfig"
+      Effect   = "Allow"
+      Action   = ["ssm:GetParameter"]
+      Resource = "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter/${local.project}/${local.env}-single-box/*"
+    },
+    {
+      Sid      = "ECRAuth"
+      Effect   = "Allow"
+      Action   = "ecr:GetAuthorizationToken"
+      Resource = "*"
+    },
+    {
+      Sid      = "ECRPull"
+      Effect   = "Allow"
+      Action   = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]
+      Resource = aws_ecr_repository.backend.arn
+    },
+    {
+      Sid      = "Backups"
+      Effect   = "Allow"
+      Action   = ["s3:PutObject", "s3:GetObject", "s3:ListBucket"]
+      Resource = [one(aws_s3_bucket.single_box_backups[*].arn), "${one(aws_s3_bucket.single_box_backups[*].arn)}/*"]
+    },
+  ]
+}
+
 resource "aws_iam_role_policy" "single_box" {
   count = var.single_box ? 1 : 0
 
@@ -161,31 +193,7 @@ resource "aws_iam_role_policy" "single_box" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "ReadBoxConfig"
-        Effect   = "Allow"
-        Action   = ["ssm:GetParameter"]
-        Resource = "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter/${local.project}/${local.env}-single-box/*"
-      },
-      {
-        Sid      = "ECRAuth"
-        Effect   = "Allow"
-        Action   = "ecr:GetAuthorizationToken"
-        Resource = "*"
-      },
-      {
-        Sid      = "ECRPull"
-        Effect   = "Allow"
-        Action   = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]
-        Resource = aws_ecr_repository.backend.arn
-      },
-      {
-        Sid      = "Backups"
-        Effect   = "Allow"
-        Action   = ["s3:PutObject", "s3:GetObject", "s3:ListBucket"]
-        Resource = [aws_s3_bucket.single_box_backups[0].arn, "${aws_s3_bucket.single_box_backups[0].arn}/*"]
-      },
+    Statement = concat(local.single_box_access_statements, [
       {
         # Idle stop. Scoped by tag rather than ARN so this policy exists
         # before the instance does (aws_instance.livekit depends on it).
@@ -195,7 +203,7 @@ resource "aws_iam_role_policy" "single_box" {
         Resource  = "arn:aws:ec2:${var.region}:${data.aws_caller_identity.current.account_id}:instance/*"
         Condition = { StringEquals = { "aws:ResourceTag/Name" = "${local.project}-livekit-${local.env}" } }
       }
-    ]
+    ])
   })
 }
 
@@ -302,6 +310,22 @@ resource "aws_lambda_function_url" "wake" {
   authorization_type = "NONE"
 }
 
+# A public function URL needs two resource-policy statements: InvokeFunctionUrl
+# and InvokeFunction limited to calls made through the URL. AWS provider 5.x adds
+# only the first when it creates the URL (6.x adds both), so without this every
+# wake link answered 403 before the function ever ran. aws_lambda_permission in
+# 5.x cannot express the InvokedViaFunctionUrl condition, hence the CLI call.
+# Drop this once the provider is on 6.x.
+resource "terraform_data" "wake_url_invoke_permission" {
+  count = var.single_box ? 1 : 0
+
+  triggers_replace = [aws_lambda_function_url.wake[0].url_id]
+
+  provisioner "local-exec" {
+    command = "aws lambda add-permission --region ${var.region} --function-name ${aws_lambda_function.wake[0].function_name} --statement-id FunctionURLAllowInvokeAction --action lambda:InvokeFunction --principal=* --invoked-via-function-url"
+  }
+}
+
 # ---------- Spend guard ----------
 
 resource "aws_budgets_budget" "wavis" {
@@ -345,7 +369,17 @@ resource "aws_iam_role_policy" "github_backend_deploy_single_box" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat(local.lightsail ? [
+      {
+        # The Lightsail box is an SSM hybrid node (mi-...), whose ID only
+        # exists after it registers, so match the tag its activation gives it.
+        Sid       = "RunDeployOnLightsailBox"
+        Effect    = "Allow"
+        Action    = "ssm:SendCommand"
+        Resource  = "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:managed-instance/*"
+        Condition = { StringEquals = { "ssm:resourceTag/WavisBox" = local.env } }
+      }
+      ] : [], [
       {
         Sid      = "ImageTag"
         Effect   = "Allow"
@@ -368,6 +402,6 @@ resource "aws_iam_role_policy" "github_backend_deploy_single_box" {
         Action   = ["ssm:GetCommandInvocation", "ec2:DescribeInstances"]
         Resource = "*"
       }
-    ]
+    ])
   })
 }

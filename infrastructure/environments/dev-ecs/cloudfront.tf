@@ -1,6 +1,10 @@
 locals {
   backend_origin_id = "${local.project}-${local.env}-alb-origin"
   livekit_origin_id = "${local.project}-${local.env}-livekit-origin"
+
+  # The box CloudFront sends traffic to: the Lightsail one once its hostname is
+  # set (lightsail_box.tf), otherwise the EC2 one.
+  box_origin_hostname = local.lightsail && var.lightsail_origin_hostname != "" ? var.lightsail_origin_hostname : local.livekit_eip_hostname
 }
 
 resource "aws_cloudfront_distribution" "backend" {
@@ -42,7 +46,7 @@ resource "aws_cloudfront_distribution" "backend" {
   # distribution -- and its *.cloudfront.net domain baked into shipped
   # clients -- survives.
   origin {
-    domain_name         = local.active ? aws_lb.backend[0].dns_name : local.livekit_eip_hostname
+    domain_name         = local.active ? aws_lb.backend[0].dns_name : local.box_origin_hostname
     origin_id           = local.backend_origin_id
     connection_attempts = local.active || var.single_box ? 3 : 1
     connection_timeout  = local.active || var.single_box ? 10 : 2
@@ -73,7 +77,7 @@ resource "aws_cloudfront_distribution" "backend" {
   }
 
   origin {
-    domain_name = local.livekit_eip_hostname
+    domain_name = local.box_origin_hostname
     origin_id   = local.livekit_origin_id
 
     custom_origin_config {
