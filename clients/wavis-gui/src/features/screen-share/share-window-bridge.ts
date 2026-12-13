@@ -269,30 +269,6 @@ export function emitShareUserState(state: ShareUserState): void {
   fireAndForget('share:user-state', state);
 }
 
-/** A remote sharer's HD budget, relayed to viewer windows (see voice-room shareHdUntil). */
-export interface ShareHdStatePayload {
-  participantId: string;
-  /** Epoch ms when full quality ends, or null while the share is reduced. */
-  hdUntilMs: number | null;
-}
-
-export function emitShareHdState(payload: ShareHdStatePayload): void {
-  fireAndForget('share-hd:state', payload);
-}
-
-export function onShareHdState(handler: (payload: ShareHdStatePayload) => void): () => void {
-  return subscribe<ShareHdStatePayload>('share-hd:state', handler);
-}
-
-/** Viewer window → main: ask this sharer for another 30 minutes of HD. */
-export function emitShareHdRequest(participantId: string): void {
-  fireAndForget('share-hd:request', { participantId });
-}
-
-export function onShareHdRequest(handler: (participantId: string) => void): () => void {
-  return subscribe<{ participantId: string }>('share-hd:request', (p) => handler(p.participantId));
-}
-
 export interface ShareVoiceParticipant {
   id: string;
   name: string;

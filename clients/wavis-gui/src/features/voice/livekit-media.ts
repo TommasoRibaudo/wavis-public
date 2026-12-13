@@ -36,14 +36,6 @@ import {
 } from './rtc-stats';
 import type { CameraMediaCallbacks, CameraQuality, CameraStartError } from './camera-types';
 import {
-  ShareHdBudget,
-  SHARE_HD_TOPIC,
-  SHARE_REDUCED_ENCODING,
-  encodeShareHdMessage,
-  parseShareHdMessage,
-  type ShareHdMessage,
-} from './share-hd-budget';
-import {
   getAudioOutputDevice,
   getAudioInputDevice,
   getInputVolume,
@@ -84,7 +76,6 @@ const DEBUG_SHARE_AUDIO = import.meta.env.VITE_DEBUG_SHARE_AUDIO === 'true';
 const DEBUG_SHARE_TRACK_SUB = import.meta.env.VITE_DEBUG_SHARE_TRACK_SUBSCRIPTION === 'true';
 const DEBUG_MAC_SHARE_AUDIO = import.meta.env.VITE_DEBUG_MAC_SHARE_AUDIO === 'true';
 const DEBUG_VIDEO_FEED = import.meta.env.VITE_DEBUG_VIDEO_FEED === 'true';
-const DEBUG_SHARE_HD = import.meta.env.VITE_DEBUG_SHARE_HD === 'true';
 // Read inside the function rather than capturing at module-load. Tests
 // (and any future reload-based flow) can change the env between imports;
 // a top-level `const` here would freeze the value at the first import in
@@ -832,11 +823,6 @@ export interface MediaCallbacks extends Partial<CameraMediaCallbacks> {
   onScreenShareSubscribed: (identity: string, stream: MediaStream) => void;
   /** Called when a remote screen share track is unsubscribed. */
   onScreenShareUnsubscribed: (identity: string) => void;
-  /**
-   * A remote sharer announced its HD budget (share-hd-budget.ts):
-   * `remainingMs` of full quality left, or null when the share is reduced.
-   */
-  onRemoteShareHdState?: (identity: string, remainingMs: number | null) => void;
   /** Called when the local screen share track ends (OS dialog stop or unpublish). */
   onLocalScreenShareEnded: () => void;
   /** Called when a remote participant mutes or unmutes their audio track. */
@@ -1422,17 +1408,6 @@ export class LiveKitModule {
   private currentPublishOptions: ScreenSharePublishOptions = { ...DEFAULT_PUBLISH_OPTIONS };
   private currentQuality: ShareQuality = 'high';
   private postPublishRetryTimeout: ReturnType<typeof setTimeout> | null = null;
-  /** Long-share bandwidth saver for our own screen share — see share-hd-budget.ts. */
-  private readonly shareHdBudget = new ShareHdBudget({
-    applyReduced: () => void this.setLocalShareEncoderReduced(true),
-    restoreFull: () => void this.setLocalShareEncoderReduced(false),
-    announce: (remainingMs) => this.publishShareHdMessage({ t: 'state', remainingMs }),
-  });
-  /** Publish-time encodings of a sender we capped, so HD can restore them. */
-  private readonly shareFullEncodings = new WeakMap<
-    RTCRtpSender,
-    Array<{ maxBitrate?: number; maxFramerate?: number }>
-  >();
   private screenShareStatsInterval: ReturnType<typeof setInterval> | null = null;
   private adaptiveState: AdaptiveQualityState | null = null;
   private nativeCaptureLeakSession: NativeCaptureLeakSessionState | null = null;
@@ -3098,9 +3073,6 @@ export class LiveKitModule {
             this.localCameraMediaTrack =
               publication.track?.mediaStreamTrack ?? this.localCameraMediaTrack;
           }
-          if (publication.source === Track.Source.ScreenShare) {
-            this.shareHdBudget.onSharePublished();
-          }
           if (publication.track?.kind === Track.Kind.Audio) {
             // Suppress local playback on screen share audio tracks — the LiveKit SDK
             // strips suppressLocalAudioPlayback from getDisplayMedia() options, so we
@@ -3138,7 +3110,6 @@ export class LiveKitModule {
             this.localCameraMediaTrack = null;
           }
           if (publication.source === Track.Source.ScreenShare) {
-            this.shareHdBudget.onShareUnpublished();
             this.callbacks.onLocalScreenShareEnded();
           }
         },
@@ -3151,22 +3122,6 @@ export class LiveKitModule {
           if (publication.source !== Track.Source.Camera) return;
           this.clearRemoteCameraEntry(participant.identity);
           this.callbacks.onRemoteCameraUnpublished?.(participant.identity);
-        },
-      );
-
-      // k2. DataReceived — long-share HD budget messages (share-hd-budget.ts)
-      addListener(
-        RoomEvent.DataReceived,
-        (payload: Uint8Array, participant?: RemoteParticipant, _kind?: unknown, topic?: string) => {
-          if (this.disposed || topic !== SHARE_HD_TOPIC || !participant) return;
-          const msg = parseShareHdMessage(payload);
-          if (!msg) return;
-          if (DEBUG_SHARE_HD) console.log(LOG, '[share-hd] received', msg, participant.identity);
-          if (msg.t === 'request') {
-            this.shareHdBudget.requestHd();
-          } else {
-            this.callbacks.onRemoteShareHdState?.(participant.identity, msg.remainingMs);
-          }
         },
       );
 
@@ -3530,7 +3485,6 @@ export class LiveKitModule {
 
     // 4c. Clear screen share stats polling
     this.stopScreenShareStatsPolling();
-    this.shareHdBudget.dispose();
 
     // Stop remote playback immediately. Network/SFU cleanup below can await,
     // but the local user should not keep hearing room or share audio.
@@ -4674,81 +4628,6 @@ export class LiveKitModule {
         startedAtMs: entry.startedAtMs,
       }))
       .sort((a, b) => b.startedAtMs - a.startedAtMs);
-  }
-
-  /** Ask a remote sharer for another window of full-quality (HD) sharing. */
-  requestShareHd(participantIdentity: string): void {
-    this.publishShareHdMessage({ t: 'request' }, [participantIdentity]);
-  }
-
-  private publishShareHdMessage(msg: ShareHdMessage, destinationIdentities?: string[]): void {
-    const localParticipant = this.room?.localParticipant;
-    if (this.disposed || !localParticipant) return;
-    if (DEBUG_SHARE_HD) console.log(LOG, '[share-hd] send', msg, destinationIdentities ?? 'all');
-    localParticipant
-      .publishData(encodeShareHdMessage(msg), {
-        reliable: true,
-        topic: SHARE_HD_TOPIC,
-        destinationIdentities,
-      })
-      .catch((err: unknown) => {
-        console.warn(LOG, '[share-hd] publishData failed:', err);
-      });
-  }
-
-  /**
-   * Cap (or restore) our screen-share encoder for the HD budget. Encoder-only:
-   * capture resolution is untouched, so quality presets and the adaptive
-   * step-down (which only change capture constraints) never fight this.
-   */
-  private async setLocalShareEncoderReduced(reduced: boolean): Promise<void> {
-    const publication = this.room?.localParticipant.getTrackPublication(Track.Source.ScreenShare);
-    const sender = (publication?.track as { sender?: RTCRtpSender | null } | undefined)?.sender;
-    if (!sender) return;
-    const params = sender.getParameters();
-    if (reduced) {
-      if (!this.shareFullEncodings.has(sender)) {
-        this.shareFullEncodings.set(
-          sender,
-          params.encodings.map((e) => ({ maxBitrate: e.maxBitrate, maxFramerate: e.maxFramerate })),
-        );
-      }
-      for (const encoding of params.encodings) {
-        encoding.maxBitrate = Math.min(
-          encoding.maxBitrate ?? SHARE_REDUCED_ENCODING.maxBitrate,
-          SHARE_REDUCED_ENCODING.maxBitrate,
-        );
-        encoding.maxFramerate = Math.min(
-          encoding.maxFramerate ?? SHARE_REDUCED_ENCODING.maxFramerate,
-          SHARE_REDUCED_ENCODING.maxFramerate,
-        );
-      }
-    } else {
-      const full = this.shareFullEncodings.get(sender);
-      if (!full) return; // never capped — already at publish-time quality
-      this.shareFullEncodings.delete(sender);
-      full.forEach((original, i) => {
-        const encoding = params.encodings.at(i);
-        if (!encoding) return;
-        if (original.maxBitrate === undefined) delete encoding.maxBitrate;
-        else encoding.maxBitrate = original.maxBitrate;
-        if (original.maxFramerate === undefined) delete encoding.maxFramerate;
-        else encoding.maxFramerate = original.maxFramerate;
-      });
-    }
-    try {
-      await sender.setParameters(params);
-      // Report what the encoder actually holds now, not what we asked for.
-      const topBitrate = sender.getParameters().encodings.at(-1)?.maxBitrate;
-      const applied = topBitrate ? ` (max ${Math.round(topBitrate / 1000)} kbps)` : '';
-      this.callbacks.onSystemEvent(
-        reduced
-          ? `screen share reduced to save bandwidth${applied} — viewers can ask for HD`
-          : `screen share back to full quality${applied}`,
-      );
-    } catch (err) {
-      console.warn(LOG, '[share-hd] setParameters failed:', err);
-    }
   }
 
   refreshRemoteScreenShare(participantIdentity: string): void {

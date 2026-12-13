@@ -165,13 +165,6 @@ function updateRemoteShareType(participantId: string, shareType?: RemoteShareTyp
   }
 }
 
-/** Ask a remote sharer for another 30 minutes of full-quality sharing. */
-export function requestShareHd(participantId: string): void {
-  if (lkModule && 'requestShareHd' in lkModule) {
-    lkModule.requestShareHd(liveKitIdentityFor(participantId));
-  }
-}
-
 function refreshRemoteScreenShare(participantId: string): void {
   if (lkModule && 'refreshRemoteScreenShare' in lkModule) {
     (
@@ -305,12 +298,6 @@ export interface VoiceRoomState {
   mediaState: MediaState;
   mediaError: string | null;
   screenShareStreams: Map<string, MediaStream | null>;
-  /**
-   * Remote sharers' HD budget (share-hd-budget.ts), keyed by participant id:
-   * epoch ms (this machine's clock) when full quality ends, or null while the
-   * share is reduced. Absent until the sharer's first announcement.
-   */
-  shareHdUntil: Map<string, number | null>;
   events: RoomEvent[];
   chatMessages: ChatMessage[];
   error: string | null;
@@ -919,7 +906,6 @@ const DEFAULT_STATE: VoiceRoomState = {
   mediaState: 'disconnected',
   mediaError: null,
   screenShareStreams: new Map(),
-  shareHdUntil: new Map(),
   events: [],
   chatMessages: [],
   error: null,
@@ -967,7 +953,6 @@ let state: VoiceRoomState = {
   chatMessages: [],
   participants: [],
   screenShareStreams: new Map(),
-  shareHdUntil: new Map(),
 };
 let remoteCameraTilesById: Record<string, RemoteCameraTileRuntimeState> = {};
 let roomPanelHadAnyVideoActive = false;
@@ -1687,7 +1672,6 @@ function cleanupPublishedMediaForSessionEnd(): void {
     participant.isSharing = false;
   }
   state.screenShareStreams = new Map();
-  state.shareHdUntil = new Map();
   state.shareQualityInfo = null;
   state.shareStats = null;
 
@@ -1986,7 +1970,6 @@ function disconnectMediaForNoSubRoom(): void {
   state.shareStats = null;
   state.videoReceiveStats = null;
   state.screenShareStreams = new Map();
-  state.shareHdUntil = new Map();
   mediaConnectedParticipantIds.clear();
   knownLiveKitIdentities.clear();
   markAllParticipantsMediaConnecting();
@@ -2746,20 +2729,10 @@ function connectMedia(
       }
       notify();
     },
-    onRemoteShareHdState: (identity, remainingMs) => {
-      const participantId = participantIdForLiveKitIdentity(identity);
-      state.shareHdUntil = new Map(state.shareHdUntil);
-      state.shareHdUntil.set(participantId, remainingMs === null ? null : Date.now() + remainingMs);
-      notify();
-    },
     onScreenShareUnsubscribed: (identity) => {
       const participantId = participantIdForLiveKitIdentity(identity);
       state.screenShareStreams = new Map(state.screenShareStreams);
       state.screenShareStreams.delete(participantId);
-      if (state.shareHdUntil.has(participantId)) {
-        state.shareHdUntil = new Map(state.shareHdUntil);
-        state.shareHdUntil.delete(participantId);
-      }
       // Clear receiver stats when no remote shares remain
       if (state.screenShareStreams.size === 0) {
         state.videoReceiveStats = null;
@@ -4299,7 +4272,6 @@ export function initSession(
     selfIsHost,
     machineState: 'connecting',
     screenShareStreams: new Map(),
-    shareHdUntil: new Map(),
   };
   resetCameraRuntimeState();
   mediaConnectedParticipantIds.clear();
@@ -4589,7 +4561,6 @@ export function leaveRoom(): void {
     chatMessages: [],
     participants: [],
     screenShareStreams: new Map(),
-    shareHdUntil: new Map(),
   };
   mediaConnectedParticipantIds.clear();
   knownLiveKitIdentities.clear();
