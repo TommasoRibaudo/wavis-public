@@ -146,7 +146,13 @@ jobs:
         run: |
           set -euo pipefail
           PREVIOUS=$(aws ssm get-parameter --name "$BOX_IMAGE_TAG_PARAM" --query Parameter.Value --output text)
-          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          # Only offer a rollback target whose image is still in ECR (the
+          # lifecycle policy keeps 5; the param's initial value never had one).
+          if [ "$PREVIOUS" != "$GITHUB_SHA" ] && aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$PREVIOUS" > /dev/null 2>&1; then
+            echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No previous single-box image in ECR ($PREVIOUS); rollback disabled for this run."
+          fi
           aws ssm put-parameter --name "$BOX_IMAGE_TAG_PARAM" --value "$GITHUB_SHA" --overwrite > /dev/null
 
       - name: Check whether the single box is running
@@ -493,5 +499,8 @@ jobs:
           set -euo pipefail
           echo "::add-mask::$BOX_INSTANCE_ID"
           aws ssm put-parameter --name "$BOX_IMAGE_TAG_PARAM" --value "$PREVIOUS_TAG" --overwrite > /dev/null
-          bash deploy/ci-run-on-box.sh "$BOX_INSTANCE_ID" "$PREVIOUS_TAG"
-          echo "Rolled back to $PREVIOUS_TAG."
+          # Roll back the image only. The box keeps this run's deploy scripts:
+          # an older commit may predate them (exit 127 on a missing script),
+          # which would leave the box unable to start on its next boot.
+          bash deploy/ci-run-on-box.sh "$BOX_INSTANCE_ID" "$GITHUB_SHA"
+          echo "Rolled back to image $PREVIOUS_TAG."
