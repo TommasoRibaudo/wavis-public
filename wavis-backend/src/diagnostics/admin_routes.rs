@@ -15,6 +15,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
@@ -47,7 +48,8 @@ fn require_admin(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     match provided {
-        Some(token) if token == expected => Ok(()),
+        // Constant-time: a short-circuiting `==` leaks the matching prefix length.
+        Some(token) if bool::from(token.as_bytes().ct_eq(expected.as_bytes())) => Ok(()),
         _ => Err(err(StatusCode::UNAUTHORIZED, "unauthorized")),
     }
 }

@@ -78,8 +78,13 @@ fn is_trusted_proxy(remote_ip: IpAddr, config: &IpConfig) -> bool {
 /// Extract the client IP address from the request.
 ///
 /// - When `config.trust_proxy_headers` is `true` and the remote IP is a trusted proxy:
-///   reads the `X-Forwarded-For` header and returns the leftmost (client-facing) IP.
-///   Falls back to the remote address if the header is absent or contains no parseable IP.
+///   reads the `X-Forwarded-For` header and walks it from the RIGHT, skipping entries
+///   that are themselves trusted proxies, and returns the first remaining IP. The
+///   leftmost entries are client-controlled (a client can send its own XFF header,
+///   which proxies append to), so only the entry appended by our own proxy is
+///   trustworthy. Falls back to the remote address if the header is absent, or if
+///   the first untrusted entry is unparseable (never skip past it to an
+///   attacker-controlled entry).
 /// - When `config.trust_proxy_headers` is `false`, or the remote IP is not in
 ///   `trusted_proxy_cidrs`: always uses the direct connection's remote address,
 ///   ignoring any proxy headers.
@@ -95,11 +100,17 @@ pub fn extract_client_ip(
         && let Some(forwarded_for) = headers.get("x-forwarded-for")
         && let Ok(value) = forwarded_for.to_str()
     {
-        // X-Forwarded-For: client, proxy1, proxy2 — leftmost is the original client
-        if let Some(leftmost) = value.split(',').next()
-            && let Ok(ip) = leftmost.trim().parse::<IpAddr>()
-        {
-            return ip;
+        // X-Forwarded-For: <client-supplied...>, <added by proxy 1>, <added by proxy 2>.
+        // Each proxy appends the address it received the request from, so the
+        // rightmost entry not belonging to a trusted proxy is the real client.
+        for entry in value.rsplit(',') {
+            let Ok(ip) = entry.trim().parse::<IpAddr>() else {
+                return remote_ip;
+            };
+            let is_proxy_hop = config.trusted_proxy_cidrs.iter().any(|c| c.contains(&ip));
+            if !is_proxy_hop {
+                return ip;
+            }
         }
     }
     remote_ip
@@ -147,10 +158,11 @@ mod tests {
 
     #[test]
     fn test_proxy_trust_reads_xff() {
-        // Req 7.2: when trust_proxy_headers=true, use X-Forwarded-For leftmost IP
+        // Req 7.2: when trust_proxy_headers=true, use the X-Forwarded-For entry
+        // appended by our proxy (rightmost), not the client-supplied leftmost one.
         let remote = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ci = make_connect_info(remote);
-        let headers = headers_with_xff("203.0.113.5, 10.0.0.1");
+        let headers = headers_with_xff("10.0.0.1, 203.0.113.5");
         let config = IpConfig {
             trust_proxy_headers: true,
             trusted_proxy_cidrs: vec![],
@@ -180,7 +192,7 @@ mod tests {
         // Req 7.2: fallback to remote addr when X-Forwarded-For is unparseable
         let remote = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ci = make_connect_info(remote);
-        let headers = headers_with_xff("not-an-ip, 10.0.0.1");
+        let headers = headers_with_xff("10.0.0.1, not-an-ip");
         let config = IpConfig {
             trust_proxy_headers: true,
             trusted_proxy_cidrs: vec![],
@@ -198,6 +210,54 @@ mod tests {
         let headers = headers_with_xff("8.8.8.8");
         let config = IpConfig {
             trust_proxy_headers: false,
+            trusted_proxy_cidrs: vec![],
+        };
+
+        let ip = extract_client_ip(&ci, &headers, &config);
+        assert_eq!(ip, remote);
+    }
+
+    #[test]
+    fn test_spoofed_leftmost_xff_is_ignored() {
+        // Behind CloudFront a client can send its own X-Forwarded-For; CloudFront
+        // appends the real viewer IP on the right. The spoofed leftmost value must
+        // never become the rate-limit key.
+        let remote = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ci = make_connect_info(remote);
+        let headers = headers_with_xff("1.1.1.1, 198.51.100.7");
+        let config = IpConfig {
+            trust_proxy_headers: true,
+            trusted_proxy_cidrs: vec![],
+        };
+
+        let ip = extract_client_ip(&ci, &headers, &config);
+        assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn test_trusted_proxy_hops_are_skipped_from_the_right() {
+        // client-spoof, real client, inner proxy (trusted) — the inner proxy hop
+        // is skipped and the real client is returned, not the spoofed entry.
+        let remote = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ci = make_connect_info(remote);
+        let headers = headers_with_xff("1.1.1.1, 198.51.100.7, 10.0.0.9");
+        let config = IpConfig {
+            trust_proxy_headers: true,
+            trusted_proxy_cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+        };
+
+        let ip = extract_client_ip(&ci, &headers, &config);
+        assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn test_unparseable_rightmost_untrusted_entry_falls_back_to_remote() {
+        // Never skip past a garbage entry to reach attacker-controlled ones.
+        let remote = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ci = make_connect_info(remote);
+        let headers = headers_with_xff("1.1.1.1, garbage");
+        let config = IpConfig {
+            trust_proxy_headers: true,
             trusted_proxy_cidrs: vec![],
         };
 
@@ -289,7 +349,7 @@ mod tests {
             prop_assert_eq!(ip, remote, "trust_proxy_headers=false must always return remote addr");
         }
 
-        // Property 12 (trust=true, no CIDR): when X-Forwarded-For is present and valid, return its leftmost IP
+        // Property 12 (trust=true, no CIDR): when X-Forwarded-For is present and valid, return its rightmost IP
         // Validates: Requirements 7.2
         #[test]
         fn prop_trust_true_uses_xff_when_valid(
@@ -309,7 +369,7 @@ mod tests {
             let config = IpConfig { trust_proxy_headers: true, trusted_proxy_cidrs: vec![] };
 
             let ip = extract_client_ip(&ci, &headers, &config);
-            prop_assert_eq!(ip, xff_ip, "trust_proxy_headers=true (no CIDR) must return leftmost XFF IP");
+            prop_assert_eq!(ip, xff_ip, "trust_proxy_headers=true (no CIDR) must return rightmost XFF IP");
         }
 
         // Property: untrusted proxy CIDR ignores XFF regardless of trust flag

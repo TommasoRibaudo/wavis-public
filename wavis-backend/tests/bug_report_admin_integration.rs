@@ -38,7 +38,7 @@ use wavis_backend::voice::sfu_bridge::SfuRoomManager;
 
 const TEST_AUTH_SECRET: &[u8] = b"test-auth-secret-at-least-32-bytes!!";
 const TEST_PEPPER: &[u8] = b"test-pepper-at-least-32-bytes!!!!!!";
-const ADMIN_TOKEN_VALUE: &str = "test-admin-token-value";
+const ADMIN_TOKEN_VALUE: &str = "test-admin-token-value-at-least-32-bytes";
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -133,6 +133,10 @@ fn build_bug_report_router(state: AppState) -> Router {
         .route("/bug-report", post(bug_routes::submit_bug_report))
         .route("/bug-report/analyze", post(bug_routes::analyze_bug_report))
         .route(
+            "/bug-report/generate-body",
+            post(bug_routes::generate_bug_report_body),
+        )
+        .route(
             "/admin/bug-report/stats",
             get(admin_routes::get_bug_report_stats),
         )
@@ -186,7 +190,7 @@ fn submit_bug_report_request(ip: IpAddr, token: Option<&str>) -> Request<Body> {
     with_connect_info(req, ip)
 }
 
-fn analyze_request(ip: IpAddr) -> Request<Body> {
+fn analyze_request(ip: IpAddr, token: &str) -> Request<Body> {
     let body = json!({
         "description": "The app crashed when I clicked mute during a call.",
         "context": {
@@ -206,6 +210,7 @@ fn analyze_request(ip: IpAddr) -> Request<Body> {
         .method("POST")
         .uri("/bug-report/analyze")
         .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
     with_connect_info(req, ip)
@@ -221,6 +226,34 @@ fn admin_request(method: &str, uri: &str, token: &str) -> Request<Body> {
 }
 
 // ===========================================================================
+// All bug-report routes require authentication (no DB needed: the extractor
+// rejects a missing Authorization header before any query).
+// ===========================================================================
+
+#[tokio::test]
+async fn anonymous_requests_to_bug_report_routes_are_rejected() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://dummy")
+        .expect("lazy pool");
+    let app = build_bug_report_router(build_test_app_state(pool));
+    let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+
+    let (status, body) = send_json(&app, submit_bug_report_request(ip, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "submit: {body:?}");
+
+    for uri in ["/bug-report/analyze", "/bug-report/generate-body"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(b"{}".to_vec()))
+            .unwrap();
+        let (status, body) = send_json(&app, with_connect_info(req, ip)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body:?}");
+    }
+}
+
+// ===========================================================================
 // Requirement 2: bug report submission is rate-limited per IP (spammy accounts)
 // ===========================================================================
 
@@ -229,11 +262,13 @@ fn admin_request(method: &str, uri: &str, token: &str) -> Request<Body> {
 async fn sixth_bug_report_from_same_ip_is_rejected() {
     let pool = test_pool().await;
     truncate_tables(&pool).await;
+    let user_id = register_test_user(&pool).await;
+    let token = sign_test_token(&pool, &user_id).await;
     let app = build_bug_report_router(build_test_app_state(pool));
     let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
 
     for i in 0..5 {
-        let (status, body) = send_json(&app, submit_bug_report_request(ip, None)).await;
+        let (status, body) = send_json(&app, submit_bug_report_request(ip, Some(&token))).await;
         assert_eq!(
             status,
             StatusCode::CREATED,
@@ -242,7 +277,7 @@ async fn sixth_bug_report_from_same_ip_is_rejected() {
         );
     }
 
-    let (status, body) = send_json(&app, submit_bug_report_request(ip, None)).await;
+    let (status, body) = send_json(&app, submit_bug_report_request(ip, Some(&token))).await;
     assert_eq!(
         status,
         StatusCode::TOO_MANY_REQUESTS,
@@ -259,11 +294,13 @@ async fn sixth_bug_report_from_same_ip_is_rejected() {
 async fn sixth_ai_analyze_call_from_same_ip_is_rejected() {
     let pool = test_pool().await;
     truncate_tables(&pool).await;
+    let user_id = register_test_user(&pool).await;
+    let token = sign_test_token(&pool, &user_id).await;
     let app = build_bug_report_router(build_test_app_state(pool));
     let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11));
 
     for i in 0..5 {
-        let (status, body) = send_json(&app, analyze_request(ip)).await;
+        let (status, body) = send_json(&app, analyze_request(ip, &token)).await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -272,7 +309,7 @@ async fn sixth_ai_analyze_call_from_same_ip_is_rejected() {
         );
     }
 
-    let (status, body) = send_json(&app, analyze_request(ip)).await;
+    let (status, body) = send_json(&app, analyze_request(ip, &token)).await;
     assert_eq!(
         status,
         StatusCode::TOO_MANY_REQUESTS,
@@ -387,11 +424,12 @@ async fn admin_stats_shows_active_ip_counts_and_banned_users() {
     let pool = test_pool().await;
     truncate_tables(&pool).await;
     let user_id = register_test_user(&pool).await;
+    let token = sign_test_token(&pool, &user_id).await;
     let app = build_bug_report_router(build_test_app_state(pool));
     let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 15));
 
     for _ in 0..2 {
-        let (status, body) = send_json(&app, submit_bug_report_request(ip, None)).await;
+        let (status, body) = send_json(&app, submit_bug_report_request(ip, Some(&token))).await;
         assert_eq!(status, StatusCode::CREATED, "seed submission: {body:?}");
     }
 

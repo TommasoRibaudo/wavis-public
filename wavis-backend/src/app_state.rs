@@ -63,6 +63,9 @@ use uuid::Uuid;
 /// Cleanup (last-leave) acquires this lock only after all room locks are released.
 pub type ActiveRoomMap = Arc<RwLock<HashMap<Uuid, String>>>;
 
+/// Minimum `ADMIN_TOKEN` length; shorter tokens disable the admin endpoints.
+pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
+
 // Shared application state injected into Axum handlers.
 // Arc is used so many concurrent websocket tasks can read/write safely.
 #[derive(Clone)]
@@ -360,7 +363,17 @@ impl AppState {
                         .unwrap_or(86400),
                 ),
             })),
-            admin_token: std::env::var("ADMIN_TOKEN").ok().filter(|s| !s.is_empty()),
+            // A short ADMIN_TOKEN is brute-forceable (the admin routes have no
+            // rate limit), so treat it as unconfigured: admin endpoints return 503.
+            admin_token: std::env::var("ADMIN_TOKEN").ok().filter(|s| {
+                let long_enough = s.len() >= MIN_ADMIN_TOKEN_LEN;
+                if !s.is_empty() && !long_enough {
+                    tracing::error!(
+                        "ADMIN_TOKEN is shorter than {MIN_ADMIN_TOKEN_LEN} bytes; admin endpoints disabled"
+                    );
+                }
+                long_enough
+            }),
             refresh_token_pepper,
             refresh_token_pepper_previous,
             alpha_invite_code_pepper,

@@ -154,6 +154,28 @@ pub fn hash_refresh_token(raw_token: &str, pepper: &[u8]) -> Vec<u8> {
 /// Recovery ID charset: A-Z0-9 (36 chars).
 const RECOVERY_ID_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
+/// Max Argon2id runs in flight at once. Each run allocates `PhraseConfig::memory_kib`
+/// (64 MiB in production), so this bounds the memory a burst of unauthenticated
+/// `/auth/recover` requests can pin on the box.
+const ARGON2_MAX_CONCURRENT: usize = 2;
+static ARGON2_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(ARGON2_MAX_CONCURRENT);
+
+/// Run an Argon2id hash/verify on the blocking pool behind `ARGON2_PERMITS`.
+/// Argon2id is deliberately slow and memory-hard; running it inline on an async
+/// worker thread stalls every other connection served by that thread.
+async fn run_argon2<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, AuthError> {
+    let _permit = ARGON2_PERMITS
+        .acquire()
+        .await
+        .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AuthError::DatabaseError(e.to_string()))
+}
+
 /// Generate a recovery ID in format `wvs-XXXX-XXXX` where X ∈ [A-Z0-9].
 pub fn generate_recovery_id() -> String {
     let mut rng = rand::thread_rng();
@@ -192,10 +214,15 @@ pub async fn register_user(
 
     // 2. Hash phrase with user_id binding
     let mut phrase_copy = phrase.to_string();
-    let hash = phrase::hash_phrase(&phrase_copy, &user_id, phrase_config)
-        .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
-    // Best-effort zeroize the phrase copy
-    phrase_copy.zeroize();
+    let config = phrase_config.clone();
+    let hash = run_argon2(move || {
+        let r = phrase::hash_phrase(&phrase_copy, &user_id, &config);
+        // Best-effort zeroize the phrase copy
+        phrase_copy.zeroize();
+        r
+    })
+    .await?
+    .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
 
     // 3. Encrypt salt + verifier before DB write
     let (enc_salt, enc_verifier) =
@@ -309,9 +336,14 @@ pub async fn register_user_with_invite(
         .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
 
     let mut phrase_copy = phrase.to_string();
-    let hash = phrase::hash_phrase(&phrase_copy, &user_id, phrase_config)
-        .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
-    phrase_copy.zeroize();
+    let config = phrase_config.clone();
+    let hash = run_argon2(move || {
+        let r = phrase::hash_phrase(&phrase_copy, &user_id, &config);
+        phrase_copy.zeroize();
+        r
+    })
+    .await?
+    .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
 
     let (enc_salt, enc_verifier) =
         phrase::encrypt_phrase_data(&hash.salt, &hash.verifier, encryption_key)
@@ -495,8 +527,13 @@ pub async fn recover_account(
         _ => {
             // Recovery ID not found (or phrase data missing) — verify against
             // dummy verifier for timing equalization, then return opaque error.
-            let _ = phrase::verify_dummy(&phrase_copy, dummy_verifier, phrase_config);
-            phrase_copy.zeroize();
+            let config = phrase_config.clone();
+            let dummy = dummy_verifier.clone();
+            let _ = run_argon2(move || {
+                let _ = phrase::verify_dummy(&phrase_copy, &dummy, &config);
+                phrase_copy.zeroize();
+            })
+            .await;
             return Err(AuthError::RecoveryIdNotFound);
         }
     };
@@ -506,11 +543,15 @@ pub async fn recover_account(
         .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
 
     // 3. Verify phrase with user_id binding
-    let valid = phrase::verify_phrase(&phrase_copy, &user_id, &salt, &verifier, phrase_config)
-        .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
-
-    // Best-effort zeroize the phrase copy
-    phrase_copy.zeroize();
+    let config = phrase_config.clone();
+    let valid = run_argon2(move || {
+        let r = phrase::verify_phrase(&phrase_copy, &user_id, &salt, &verifier, &config);
+        // Best-effort zeroize the phrase copy
+        phrase_copy.zeroize();
+        r
+    })
+    .await?
+    .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
 
     if !valid {
         return Err(AuthError::PhraseVerificationFailed);
@@ -592,9 +633,14 @@ pub async fn rotate_phrase(
 
     // 3. Verify current phrase
     let mut current_copy = current_phrase.to_string();
-    let valid = phrase::verify_phrase(&current_copy, &user_id, &salt, &verifier, phrase_config)
-        .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
-    current_copy.zeroize();
+    let config = phrase_config.clone();
+    let valid = run_argon2(move || {
+        let r = phrase::verify_phrase(&current_copy, &user_id, &salt, &verifier, &config);
+        current_copy.zeroize();
+        r
+    })
+    .await?
+    .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
 
     if !valid {
         return Err(AuthError::PhraseVerificationFailed);
@@ -602,9 +648,14 @@ pub async fn rotate_phrase(
 
     // 4. Hash new phrase
     let mut new_copy = new_phrase.to_string();
-    let new_hash = phrase::hash_phrase(&new_copy, &user_id, phrase_config)
-        .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
-    new_copy.zeroize();
+    let config = phrase_config.clone();
+    let new_hash = run_argon2(move || {
+        let r = phrase::hash_phrase(&new_copy, &user_id, &config);
+        new_copy.zeroize();
+        r
+    })
+    .await?
+    .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
 
     // 5. Encrypt new salt + verifier
     let (new_enc_salt, new_enc_verifier) =
@@ -869,6 +920,34 @@ pub fn validate_refresh_ttl(days: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_argon2_bounds_concurrent_runs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let in_flight = in_flight.clone();
+            let peak = peak.clone();
+            tasks.push(tokio::spawn(async move {
+                super::run_argon2(move || {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= super::ARGON2_MAX_CONCURRENT);
+    }
     use super::*;
     use proptest::prelude::*;
 

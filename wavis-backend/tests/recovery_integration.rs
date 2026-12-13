@@ -407,10 +407,11 @@ async fn prop17_channel_ownership_after_recovery() {
 // P1-6: Recovery rate-limiter anti-oracle (handler-level, not domain-level).
 //
 // `POST /auth/recover` must never let an attacker distinguish "recovery_id
-// doesn't exist" from "recovery_id exists but budget exhausted" by watching
-// the rate limiter. The per-recovery_id attempt is only recorded when the ID
-// was found in the DB (success or PhraseVerificationFailed) — never for
-// RecoveryIdNotFound (auth/routes.rs recover(), lines ~403-429).
+// doesn't exist" from "recovery_id exists" by watching the rate limiter. The
+// per-recovery_id attempt is recorded before the lookup for every id, so known
+// and unknown ids hit 429 after exactly the same number of attempts. (It used
+// to be recorded only for known ids, which made 429 itself the oracle, and
+// only after the Argon2 run, which let parallel requests bypass the limit.)
 // ---------------------------------------------------------------------------
 
 /// Build a minimal AppState backed by a real DB pool, matching main.rs wiring
@@ -497,7 +498,7 @@ async fn send_recover(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
 #[tokio::test]
 #[ignore]
 #[serial]
-async fn unknown_recovery_id_attempts_do_not_consume_per_rid_budget() {
+async fn per_rid_budget_is_identical_for_known_and_unknown_ids() {
     let pool = test_pool().await;
     truncate_tables(&pool).await;
 
@@ -507,43 +508,24 @@ async fn unknown_recovery_id_attempts_do_not_consume_per_rid_budget() {
     let app = build_recover_router(build_test_app_state(pool));
     let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 
-    // 5 attempts against a recovery_id that does not exist. per_rid_max is 3,
-    // but since the ID is never found, the per-rid attempt must never be
-    // recorded — all 5 must return 401, none must ever hit 429.
-    for attempt in 1..=5 {
-        let (status, _body) = send_recover(
-            &app,
-            recover_request(ip, "wvs-XXXX-FAKE", "irrelevant-phrase"),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::UNAUTHORIZED,
-            "unknown-recovery_id attempt {attempt} must be 401, never 429 (would leak that the ID is unknown but budget-exhausted)"
-        );
-    }
-
-    // Now spend the real recovery_id's budget (per_rid_max = 3) with a wrong
-    // phrase. Each of the first 3 must be 401 (found, phrase wrong) — proving
-    // the 5 unknown-ID attempts above left this budget untouched.
-    for attempt in 1..=3 {
+    // per_rid_max is 3: the first 3 attempts are 401 for both ids, the 4th is
+    // 429 for both — the response sequence must not depend on existence.
+    for recovery_id in ["wvs-XXXX-FAKE", reg.recovery_id.as_str()] {
+        for attempt in 1..=3 {
+            let (status, _body) =
+                send_recover(&app, recover_request(ip, recovery_id, "wrong-phrase")).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt}/3 for {recovery_id} must be 401, got {status}"
+            );
+        }
         let (status, _body) =
-            send_recover(&app, recover_request(ip, &reg.recovery_id, "wrong-phrase")).await;
+            send_recover(&app, recover_request(ip, recovery_id, "wrong-phrase")).await;
         assert_eq!(
             status,
-            StatusCode::UNAUTHORIZED,
-            "real recovery_id attempt {attempt}/3 must still be within budget (401), got {status}"
+            StatusCode::TOO_MANY_REQUESTS,
+            "4th attempt for {recovery_id} must be 429, known or not"
         );
     }
-
-    // The 4th attempt against the real ID must now be rate-limited — proving
-    // the budget is real (3, not inflated by the unknown-ID noise) and that
-    // it was consumed only by the real-ID attempts.
-    let (status, _body) =
-        send_recover(&app, recover_request(ip, &reg.recovery_id, "wrong-phrase")).await;
-    assert_eq!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS,
-        "4th attempt against the real recovery_id must be 429 once its own budget (3) is exhausted"
-    );
 }
