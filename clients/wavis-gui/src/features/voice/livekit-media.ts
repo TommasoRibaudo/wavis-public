@@ -7,7 +7,7 @@
  * VoiceRoom session — never reused across sessions.
  */
 
-import { Room, RoomEvent, Track, VideoQuality, VideoPreset } from 'livekit-client';
+import { Room, RoomEvent, Track, VideoPreset } from 'livekit-client';
 import type {
   AudioProcessorOptions,
   RoomConnectOptions,
@@ -35,6 +35,14 @@ import {
   type RtcStatsEntry,
 } from './rtc-stats';
 import type { CameraMediaCallbacks, CameraQuality, CameraStartError } from './camera-types';
+import {
+  ShareHdBudget,
+  SHARE_HD_TOPIC,
+  SHARE_REDUCED_ENCODING,
+  encodeShareHdMessage,
+  parseShareHdMessage,
+  type ShareHdMessage,
+} from './share-hd-budget';
 import {
   getAudioOutputDevice,
   getAudioInputDevice,
@@ -76,6 +84,7 @@ const DEBUG_SHARE_AUDIO = import.meta.env.VITE_DEBUG_SHARE_AUDIO === 'true';
 const DEBUG_SHARE_TRACK_SUB = import.meta.env.VITE_DEBUG_SHARE_TRACK_SUBSCRIPTION === 'true';
 const DEBUG_MAC_SHARE_AUDIO = import.meta.env.VITE_DEBUG_MAC_SHARE_AUDIO === 'true';
 const DEBUG_VIDEO_FEED = import.meta.env.VITE_DEBUG_VIDEO_FEED === 'true';
+const DEBUG_SHARE_HD = import.meta.env.VITE_DEBUG_SHARE_HD === 'true';
 // Read inside the function rather than capturing at module-load. Tests
 // (and any future reload-based flow) can change the env between imports;
 // a top-level `const` here would freeze the value at the first import in
@@ -823,6 +832,11 @@ export interface MediaCallbacks extends Partial<CameraMediaCallbacks> {
   onScreenShareSubscribed: (identity: string, stream: MediaStream) => void;
   /** Called when a remote screen share track is unsubscribed. */
   onScreenShareUnsubscribed: (identity: string) => void;
+  /**
+   * A remote sharer announced its HD budget (share-hd-budget.ts):
+   * `remainingMs` of full quality left, or null when the share is reduced.
+   */
+  onRemoteShareHdState?: (identity: string, remainingMs: number | null) => void;
   /** Called when the local screen share track ends (OS dialog stop or unpublish). */
   onLocalScreenShareEnded: () => void;
   /** Called when a remote participant mutes or unmutes their audio track. */
@@ -1332,7 +1346,6 @@ export class LiveKitModule {
       stream: MediaStream;
       startedAtMs: number;
       trackSid: string;
-      dummyVideo?: HTMLVideoElement;
       trackEndedCleanup?: () => void;
     }
   > = new Map();
@@ -1409,6 +1422,17 @@ export class LiveKitModule {
   private currentPublishOptions: ScreenSharePublishOptions = { ...DEFAULT_PUBLISH_OPTIONS };
   private currentQuality: ShareQuality = 'high';
   private postPublishRetryTimeout: ReturnType<typeof setTimeout> | null = null;
+  /** Long-share bandwidth saver for our own screen share — see share-hd-budget.ts. */
+  private readonly shareHdBudget = new ShareHdBudget({
+    applyReduced: () => void this.setLocalShareEncoderReduced(true),
+    restoreFull: () => void this.setLocalShareEncoderReduced(false),
+    announce: (remainingMs) => this.publishShareHdMessage({ t: 'state', remainingMs }),
+  });
+  /** Publish-time encodings of a sender we capped, so HD can restore them. */
+  private readonly shareFullEncodings = new WeakMap<
+    RTCRtpSender,
+    Array<{ maxBitrate?: number; maxFramerate?: number }>
+  >();
   private screenShareStatsInterval: ReturnType<typeof setInterval> | null = null;
   private adaptiveState: AdaptiveQualityState | null = null;
   private nativeCaptureLeakSession: NativeCaptureLeakSessionState | null = null;
@@ -2771,11 +2795,11 @@ export class LiveKitModule {
                 );
               this.setRemoteShareType(participant.identity, undefined);
             }
+            // Subscribed but not forwarded — see attachRemoteScreenShareTrack.
             // Same partial-mock reasoning as the TrackPublished camera case above.
             /* eslint-disable @typescript-eslint/no-unnecessary-condition */
             publication.setSubscribed?.(true);
-            publication.setEnabled?.(true);
-            publication.setVideoQuality?.(VideoQuality.HIGH);
+            publication.setEnabled?.(false);
             /* eslint-enable @typescript-eslint/no-unnecessary-condition */
             return;
           }
@@ -2799,7 +2823,6 @@ export class LiveKitModule {
             // VideoTile attaches via `video.srcObject = new MediaStream([track])`, bypassing
             // LiveKit's element observer (track.attach()/registerElement). With no registered
             // consumer, adaptiveStream pauses the track server-side after the first frame.
-            // Same override the screen-share path uses below.
             publication.setEnabled(true);
 
             const previous = this.cameraTracks.get(participant.identity);
@@ -2979,10 +3002,6 @@ export class LiveKitModule {
             const entry = this.screenShareElements.get(participant.identity);
             if (entry && entry.trackSid === track.sid) {
               entry.trackEndedCleanup?.();
-              if (entry.dummyVideo) {
-                entry.dummyVideo.srcObject = null;
-                entry.dummyVideo.remove();
-              }
               this.screenShareElements.delete(participant.identity);
               this.callbacks.onScreenShareUnsubscribed(participant.identity);
               this.syncScreenShareAudioPolicy(participant.identity);
@@ -3030,10 +3049,6 @@ export class LiveKitModule {
         if (this.screenShareElements.has(participant.identity)) {
           const entry = this.screenShareElements.get(participant.identity);
           entry?.trackEndedCleanup?.();
-          if (entry?.dummyVideo) {
-            entry.dummyVideo.srcObject = null;
-            entry.dummyVideo.remove();
-          }
           this.screenShareElements.delete(participant.identity);
           this.callbacks.onScreenShareUnsubscribed(participant.identity);
         }
@@ -3083,6 +3098,9 @@ export class LiveKitModule {
             this.localCameraMediaTrack =
               publication.track?.mediaStreamTrack ?? this.localCameraMediaTrack;
           }
+          if (publication.source === Track.Source.ScreenShare) {
+            this.shareHdBudget.onSharePublished();
+          }
           if (publication.track?.kind === Track.Kind.Audio) {
             // Suppress local playback on screen share audio tracks — the LiveKit SDK
             // strips suppressLocalAudioPlayback from getDisplayMedia() options, so we
@@ -3120,6 +3138,7 @@ export class LiveKitModule {
             this.localCameraMediaTrack = null;
           }
           if (publication.source === Track.Source.ScreenShare) {
+            this.shareHdBudget.onShareUnpublished();
             this.callbacks.onLocalScreenShareEnded();
           }
         },
@@ -3132,6 +3151,22 @@ export class LiveKitModule {
           if (publication.source !== Track.Source.Camera) return;
           this.clearRemoteCameraEntry(participant.identity);
           this.callbacks.onRemoteCameraUnpublished?.(participant.identity);
+        },
+      );
+
+      // k2. DataReceived — long-share HD budget messages (share-hd-budget.ts)
+      addListener(
+        RoomEvent.DataReceived,
+        (payload: Uint8Array, participant?: RemoteParticipant, _kind?: unknown, topic?: string) => {
+          if (this.disposed || topic !== SHARE_HD_TOPIC || !participant) return;
+          const msg = parseShareHdMessage(payload);
+          if (!msg) return;
+          if (DEBUG_SHARE_HD) console.log(LOG, '[share-hd] received', msg, participant.identity);
+          if (msg.t === 'request') {
+            this.shareHdBudget.requestHd();
+          } else {
+            this.callbacks.onRemoteShareHdState?.(participant.identity, msg.remainingMs);
+          }
         },
       );
 
@@ -3252,11 +3287,11 @@ export class LiveKitModule {
               LOG,
               `screen share stream state ${streamState} for ${participant.identity} — trackSid: ${publication.trackSid}, ts: ${Date.now()}`,
             );
+            // Subscribed but not forwarded — see attachRemoteScreenShareTrack.
             // Same partial-mock reasoning as the TrackPublished case above.
             /* eslint-disable @typescript-eslint/no-unnecessary-condition */
             publication.setSubscribed?.(true);
-            publication.setEnabled?.(true);
-            publication.setVideoQuality?.(VideoQuality.HIGH);
+            publication.setEnabled?.(false);
             /* eslint-enable @typescript-eslint/no-unnecessary-condition */
             if (streamState === Track.StreamState.Paused) {
               console.log(
@@ -3283,7 +3318,6 @@ export class LiveKitModule {
                   ...entry,
                   stream: freshStream,
                 });
-                if (entry.dummyVideo) entry.dummyVideo.srcObject = freshStream;
                 if (DEBUG_CAPTURE)
                   console.log(LOG, `screen share resumed — new streamId: ${freshStream.id}`);
                 this.callbacks.onScreenShareSubscribed(participant.identity, freshStream);
@@ -3496,6 +3530,7 @@ export class LiveKitModule {
 
     // 4c. Clear screen share stats polling
     this.stopScreenShareStatsPolling();
+    this.shareHdBudget.dispose();
 
     // Stop remote playback immediately. Network/SFU cleanup below can await,
     // but the local user should not keep hearing room or share audio.
@@ -3599,13 +3634,9 @@ export class LiveKitModule {
     // screen-share/audio-only streams can keep feeding the Web Audio graph.
     this.cleanupAllParticipantAudio();
 
-    // 8. Clear screen share entries and remove dummy video elements
+    // 8. Clear screen share entries
     for (const entry of this.screenShareElements.values()) {
       entry.trackEndedCleanup?.();
-      if (entry.dummyVideo) {
-        entry.dummyVideo.srcObject = null;
-        entry.dummyVideo.remove();
-      }
     }
     this.screenShareElements.clear();
 
@@ -4575,14 +4606,9 @@ export class LiveKitModule {
         // Build a new MediaStream from the replacement track
         const newStream = new MediaStream([currentTrack.mediaStreamTrack]);
 
-        // Update the dummy video element
-        if (entry.dummyVideo) {
-          entry.dummyVideo.srcObject = newStream;
-          entry.dummyVideo.play().catch(() => {});
-        }
-
-        // Keep the publication enabled
-        publication.setEnabled(true);
+        // Keep the publication subscribed but not forwarded — see
+        // attachRemoteScreenShareTrack.
+        publication.setEnabled(false);
 
         // Clean up old listener and install a new one for the replacement track
         cleaned = true;
@@ -4593,7 +4619,6 @@ export class LiveKitModule {
           stream: newStream,
           startedAtMs: entry.startedAtMs,
           trackSid: currentTrack.sid ?? entry.trackSid,
-          dummyVideo: entry.dummyVideo,
           trackEndedCleanup: this.monitorScreenShareTrack(participant, publication, currentTrack),
         });
 
@@ -4651,6 +4676,81 @@ export class LiveKitModule {
       .sort((a, b) => b.startedAtMs - a.startedAtMs);
   }
 
+  /** Ask a remote sharer for another window of full-quality (HD) sharing. */
+  requestShareHd(participantIdentity: string): void {
+    this.publishShareHdMessage({ t: 'request' }, [participantIdentity]);
+  }
+
+  private publishShareHdMessage(msg: ShareHdMessage, destinationIdentities?: string[]): void {
+    const localParticipant = this.room?.localParticipant;
+    if (this.disposed || !localParticipant) return;
+    if (DEBUG_SHARE_HD) console.log(LOG, '[share-hd] send', msg, destinationIdentities ?? 'all');
+    localParticipant
+      .publishData(encodeShareHdMessage(msg), {
+        reliable: true,
+        topic: SHARE_HD_TOPIC,
+        destinationIdentities,
+      })
+      .catch((err: unknown) => {
+        console.warn(LOG, '[share-hd] publishData failed:', err);
+      });
+  }
+
+  /**
+   * Cap (or restore) our screen-share encoder for the HD budget. Encoder-only:
+   * capture resolution is untouched, so quality presets and the adaptive
+   * step-down (which only change capture constraints) never fight this.
+   */
+  private async setLocalShareEncoderReduced(reduced: boolean): Promise<void> {
+    const publication = this.room?.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+    const sender = (publication?.track as { sender?: RTCRtpSender | null } | undefined)?.sender;
+    if (!sender) return;
+    const params = sender.getParameters();
+    if (reduced) {
+      if (!this.shareFullEncodings.has(sender)) {
+        this.shareFullEncodings.set(
+          sender,
+          params.encodings.map((e) => ({ maxBitrate: e.maxBitrate, maxFramerate: e.maxFramerate })),
+        );
+      }
+      for (const encoding of params.encodings) {
+        encoding.maxBitrate = Math.min(
+          encoding.maxBitrate ?? SHARE_REDUCED_ENCODING.maxBitrate,
+          SHARE_REDUCED_ENCODING.maxBitrate,
+        );
+        encoding.maxFramerate = Math.min(
+          encoding.maxFramerate ?? SHARE_REDUCED_ENCODING.maxFramerate,
+          SHARE_REDUCED_ENCODING.maxFramerate,
+        );
+      }
+    } else {
+      const full = this.shareFullEncodings.get(sender);
+      if (!full) return; // never capped — already at publish-time quality
+      this.shareFullEncodings.delete(sender);
+      full.forEach((original, i) => {
+        const encoding = params.encodings.at(i);
+        if (!encoding) return;
+        if (original.maxBitrate === undefined) delete encoding.maxBitrate;
+        else encoding.maxBitrate = original.maxBitrate;
+        if (original.maxFramerate === undefined) delete encoding.maxFramerate;
+        else encoding.maxFramerate = original.maxFramerate;
+      });
+    }
+    try {
+      await sender.setParameters(params);
+      // Report what the encoder actually holds now, not what we asked for.
+      const topBitrate = sender.getParameters().encodings.at(-1)?.maxBitrate;
+      const applied = topBitrate ? ` (max ${Math.round(topBitrate / 1000)} kbps)` : '';
+      this.callbacks.onSystemEvent(
+        reduced
+          ? `screen share reduced to save bandwidth${applied} — viewers can ask for HD`
+          : `screen share back to full quality${applied}`,
+      );
+    } catch (err) {
+      console.warn(LOG, '[share-hd] setParameters failed:', err);
+    }
+  }
+
   refreshRemoteScreenShare(participantIdentity: string): void {
     const participant = this.room?.remoteParticipants.get(participantIdentity);
     if (!participant) {
@@ -4674,15 +4774,14 @@ export class LiveKitModule {
       return;
     }
 
-    // All three are declared non-optional in the livekit-client SDK, but this
+    // Both are declared non-optional in the livekit-client SDK, but this
     // file's own test mocks construct partial publication objects that don't
-    // always implement all three (confirmed against livekit-media.test.ts).
+    // always implement them (confirmed against livekit-media.test.ts).
+    // Subscribed but not forwarded — see attachRemoteScreenShareTrack.
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
     publication.setSubscribed?.(true);
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    publication.setEnabled?.(true);
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    publication.setVideoQuality?.(VideoQuality.HIGH);
+    publication.setEnabled?.(false);
 
     const track = publication.track;
     if (track && track.kind === Track.Kind.Video) {
@@ -6175,22 +6274,23 @@ export class LiveKitModule {
     track: RemoteTrack,
     reason: 'track_subscribed' | 'participant_connected_recovery' | 'signaling_recovery',
   ): void {
-    // Force the track to stay enabled and pin it at HIGH quality.
-    // With adaptiveStream:true and dynacast:true, the server chooses which
-    // simulcast layer to deliver based on subscriber quality preferences.
-    // The dummyVideo below is created via srcObject (not track.attach()), so
-    // LiveKit's element observer never fires for it — without an explicit
-    // setVideoQuality call, the server has no demand signal and dynacast may
-    // pause or drop the HIGH layer entirely. Pinning HIGH here fixes that
-    // without disabling dynacast globally.
+    // Keep the main-room subscription but tell the SFU to forward no video.
+    // Nothing in this window renders share video: pop-out and Watch All
+    // windows each hold their own direct LiveKit subscription
+    // (screen-share/viewer-connection.ts). The subscription stays only so the
+    // MediaStream entry keeps driving the "share is live" state, the
+    // stale-track recovery and the share-audio re-attach triggers — all of
+    // which read track readyState/identity, never frames. A disabled track
+    // stays readyState 'live'. Forwarding it enabled at HIGH used to send
+    // every participant every share at full bitrate into a hidden 1x1 element,
+    // which was most of the SFU's egress bill.
     // setSubscribed is declared non-optional in the livekit-client SDK, but this
     // file's own test mocks construct partial publication objects that don't
     // always implement it (confirmed against livekit-media.test.ts) — keep the
     // guard.
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
     publication.setSubscribed?.(true);
-    publication.setEnabled(true);
-    publication.setVideoQuality(VideoQuality.HIGH);
+    publication.setEnabled(false);
 
     const nextTrackSid = track.sid ?? publication.trackSid;
     const existing = this.screenShareElements.get(participant.identity);
@@ -6200,33 +6300,14 @@ export class LiveKitModule {
 
     if (existing) {
       existing.trackEndedCleanup?.();
-      if (existing.dummyVideo) {
-        existing.dummyVideo.srcObject = null;
-        existing.dummyVideo.remove();
-      }
     }
 
     const stream = new MediaStream([track.mediaStreamTrack]);
-
-    // Attach a hidden <video> element so LiveKit's adaptive stream
-    // considers this track "consumed" and keeps sending frames.
-    const dummyVideo = document.createElement('video');
-    dummyVideo.srcObject = stream;
-    dummyVideo.muted = true;
-    // position:fixed bottom:0 right:0 keeps the element inside the viewport so
-    // adaptiveStream's IntersectionObserver reports ratio > 0 and does not pause
-    // the track. top/left:-9999px would be outside the viewport (ratio=0) and
-    // cause adaptiveStream to repeatedly fight our setEnabled(true) calls.
-    dummyVideo.style.cssText =
-      'position:fixed;bottom:0;right:0;width:1px;height:1px;pointer-events:none;opacity:0;z-index:-9999;';
-    document.body.appendChild(dummyVideo);
-    dummyVideo.play().catch(() => {});
 
     this.screenShareElements.set(participant.identity, {
       stream,
       startedAtMs: existing?.startedAtMs ?? Date.now(),
       trackSid: nextTrackSid,
-      dummyVideo,
       trackEndedCleanup: this.monitorScreenShareTrack(participant, publication, track),
     });
     if (DEBUG_CAPTURE) {
@@ -6239,9 +6320,10 @@ export class LiveKitModule {
 
     // If the track is already muted at subscription time (SFU paused it before
     // we joined), TrackStreamStateChanged never fires a Paused→Active transition.
-    // Listen for the native unmute event as a direct fallback: when the SFU
-    // resumes sending (after our setEnabled(true) above), emit a fresh stream
-    // so Watch All's reference-equality check detects the change and reattaches.
+    // Listen for the native unmute event as a direct fallback: if the SFU ever
+    // resumes sending, emit a fresh stream so reference-equality consumers
+    // (share-audio re-attach) see the change. With forwarding disabled above
+    // this normally never fires.
     if (track.mediaStreamTrack.muted) {
       const mst = track.mediaStreamTrack;
       const onUnmute = () => {
@@ -6253,7 +6335,6 @@ export class LiveKitModule {
           ...currentEntry,
           stream: freshStream,
         });
-        if (currentEntry.dummyVideo) currentEntry.dummyVideo.srcObject = freshStream;
         console.log(
           LOG,
           `screen share track unmuted for ${participant.identity} — emitting fresh stream ${freshStream.id}`,

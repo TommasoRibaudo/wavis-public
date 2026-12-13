@@ -53,6 +53,7 @@ function makeState(overrides?: Partial<VoiceRoomState>): VoiceRoomState {
     mediaState: 'connected',
     mediaError: null,
     screenShareStreams: new Map(),
+    shareHdUntil: new Map(),
     events: [],
     chatMessages: [],
     error: null,

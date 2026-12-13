@@ -2734,7 +2734,11 @@ describe('Screen share and device selection', () => {
       }
     });
 
-    it('re-pins screen-share subscription demand on stream-state changes', async () => {
+    // The main window never renders share video (viewer windows hold their own
+    // LiveKit subscription), so it keeps the subscription for liveness state
+    // but must never ask the SFU to forward frames — that was a full-bitrate
+    // copy of every share to every participant.
+    it('keeps screen-share subscribed but not forwarded on stream-state changes', async () => {
       resetAll();
       const cbs = createMockCallbacks();
       const mod = new LiveKitModule(cbs);
@@ -2753,8 +2757,9 @@ describe('Screen share and device selection', () => {
       emitRoomEvent('trackStreamStateChanged', publication, 'paused', { identity: 'alice' });
 
       expect(publication.setSubscribed).toHaveBeenCalledWith(true);
-      expect(publication.setEnabled).toHaveBeenCalledWith(true);
-      expect(publication.setVideoQuality).toHaveBeenCalledWith(2);
+      expect(publication.setEnabled).toHaveBeenCalledWith(false);
+      expect(publication.setEnabled).not.toHaveBeenCalledWith(true);
+      expect(publication.setVideoQuality).not.toHaveBeenCalled();
 
       mod.disconnect();
     });
@@ -3058,7 +3063,9 @@ describe('Screen share and device selection', () => {
       const subCallsAfterRecovery = cbs.calls.filter((c) => c.method === 'onScreenShareSubscribed');
       expect(subCallsAfterRecovery).toHaveLength(1);
       expect(subCallsAfterRecovery[0].args[0]).toBe('alice');
-      expect(publication.setEnabled).toHaveBeenCalledWith(true);
+      // Recovered as subscribed-but-not-forwarded, like every main-room share.
+      expect(publication.setEnabled).toHaveBeenCalledWith(false);
+      expect(publication.setEnabled).not.toHaveBeenCalledWith(true);
 
       emitRoomEvent('trackSubscribed', track, publication, participant);
 

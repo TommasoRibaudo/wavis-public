@@ -15,6 +15,7 @@ import FullscreenButton from '@shared/FullscreenButton';
 import { FixedBugReportButton } from '@features/diagnostics/BugReportButton';
 import ShareSwitchingOverlay from './ShareSwitchingOverlay';
 import ShareLoadingOverlay from './ShareLoadingOverlay';
+import ShareHdNotice from './ShareHdNotice';
 
 /* ─── Constants ─────────────────────────────────────────────────── */
 
@@ -793,6 +794,7 @@ export default function ScreenSharePage() {
         )}
         {isSwitching && <ShareSwitchingOverlay displayName={p.username} />}
         {shouldShowShareLoadingOverlay(hasRenderedFrame, Boolean(error)) && <ShareLoadingOverlay />}
+        {!p.canvasFallback && <ShareHdNotice participantId={p.participantId} />}
 
         {/* Zoom overlay */}
         {zoom > 1 && (

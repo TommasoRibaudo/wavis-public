@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  emitShareHdState,
   emitShareRestoreVolume,
   emitShareUserState,
   emitShareVoiceParticipants,
@@ -30,6 +31,7 @@ import {
   onScreenSharePopBackIn,
   onScreenShareViewerReady,
   onScreenShareVolumeChange,
+  onShareHdRequest,
   onShareToggleDeafen,
   onShareToggleMute,
   onShareToggleShare,
@@ -57,6 +59,7 @@ import {
   persistStreamMuted,
   getPersistedStreamMuted,
   liveKitIdentityForParticipant,
+  requestShareHd,
   type RoomParticipant,
   type VoiceRoomState,
 } from './voice-room';
@@ -782,6 +785,19 @@ export function useShareViewerWindows({
     }
     prevStreamsRef.current = new Map(screenShareStreams);
   }, [watchingShareIds, roomState?.screenShareStreams]);
+
+  // Relay remote sharers' HD budget to viewer windows (pop-outs and Watch All
+  // tiles show the "HD for 30 more min" button from it). Sharers re-announce
+  // every 15s, so a window opened later catches up on the next announcement.
+  useEffect(() => {
+    const shareHdUntil = roomState?.shareHdUntil;
+    if (!shareHdUntil) return;
+    for (const [participantId, hdUntilMs] of shareHdUntil) {
+      emitShareHdState({ participantId, hdUntilMs });
+    }
+  }, [roomState?.shareHdUntil]);
+
+  useEffect(() => onShareHdRequest(requestShareHd), []);
 
   // Listen for child windows closing themselves
   useEffect(() => {

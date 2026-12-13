@@ -6,6 +6,7 @@ import { useAutoHide } from '@shared/hooks/useAutoHide';
 import { VolumeSlider } from '@shared/VolumeSlider';
 import ShareSwitchingOverlay from './ShareSwitchingOverlay';
 import ShareLoadingOverlay from './ShareLoadingOverlay';
+import ShareHdNotice from './ShareHdNotice';
 import {
   DEBUG_SHARE_VIEW,
   LOG,
@@ -479,6 +480,10 @@ const ShareTile = memo(function ShareTile({
       {isSwitching && <ShareSwitchingOverlay compact displayName={displayName} />}
       {!isDiagnosticTest && shouldShowShareLoadingOverlay(hasRenderedFrame, Boolean(error)) && (
         <ShareLoadingOverlay compact />
+      )}
+
+      {!isDiagnosticTest && !canvasFallback && (
+        <ShareHdNotice participantId={participantId} compact />
       )}
 
       {/* Pop-out icon (top-right on hover) */}
