@@ -39,10 +39,10 @@ workflows:
           include: true
       cancel_previous_builds: true
     environment:
-      # npm 10 (Node 22's default) crashes in arborist #loadPeerSet with
-      # "Cannot read properties of null (reading 'edgesOut')" on this tree
-      # (no lockfile is committed). npm 11 installs it cleanly.
-      npm: 11.19.0
+      # Node 24 bundles npm 11. npm 10 (Node 22) crashes in arborist
+      # #loadPeerSet ("reading 'edgesOut'") on this tree, and pinning
+      # npm 11 alone fails on the Windows image. Matches GitHub CI and local.
+      node: 24.21.0
       groups:
         - desktop-release
       vars:
@@ -156,10 +156,10 @@ workflows:
           include: true
       cancel_previous_builds: true
     environment:
-      # npm 10 (Node 22's default) crashes in arborist #loadPeerSet with
-      # "Cannot read properties of null (reading 'edgesOut')" on this tree
-      # (no lockfile is committed). npm 11 installs it cleanly.
-      npm: 11.19.0
+      # Node 24 bundles npm 11. npm 10 (Node 22) crashes in arborist
+      # #loadPeerSet ("reading 'edgesOut'") on this tree, and pinning
+      # npm 11 alone fails on the Windows image. Matches GitHub CI and local.
+      node: 24.21.0
       groups:
         - desktop-release
       vars:
@@ -245,10 +245,10 @@ workflows:
           include: true
       cancel_previous_builds: true
     environment:
-      # npm 10 (Node 22's default) crashes in arborist #loadPeerSet with
-      # "Cannot read properties of null (reading 'edgesOut')" on this tree
-      # (no lockfile is committed). npm 11 installs it cleanly.
-      npm: 11.19.0
+      # Node 24 bundles npm 11. npm 10 (Node 22) crashes in arborist
+      # #loadPeerSet ("reading 'edgesOut'") on this tree, and pinning
+      # npm 11 alone fails on the Windows image. Matches GitHub CI and local.
+      node: 24.21.0
       groups:
         - desktop-release
       vars:
