@@ -41,6 +41,8 @@ jobs:
     timeout-minutes: 70
 
     env:
+      # No checkout in this job, so gh cannot infer the repo from git.
+      GH_REPO: ${{ github.repository }}
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
     steps:
