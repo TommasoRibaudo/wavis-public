@@ -161,6 +161,12 @@ jobs:
         run: |
           set -euo pipefail
           echo "::add-mask::$BOX_INSTANCE_ID"
+          # mi-... is the Lightsail box's SSM hybrid node ID: always on, and
+          # not an EC2 instance (infrastructure/environments/dev-ecs/lightsail_box.tf).
+          if [[ "$BOX_INSTANCE_ID" == mi-* ]]; then
+            echo "running=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           STATE=$(aws ec2 describe-instances --instance-ids "$BOX_INSTANCE_ID" --query 'Reservations[0].Instances[0].State.Name' --output text)
           echo "running=$([ "$STATE" = running ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           [ "$STATE" = running ] || echo "Box is $STATE; it will start on $GITHUB_SHA at its next boot."

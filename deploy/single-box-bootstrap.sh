@@ -10,6 +10,9 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 UNIT_DIR="/etc/systemd/system"
+# Written only on a Lightsail box (infrastructure/.../lightsail_box.tf).
+HOST_ENV="/etc/wavis/host.env"
+BOX_HOST=$(grep -m1 "^BOX_HOST=" "$HOST_ENV" 2>/dev/null | cut -d= -f2- || true)
 
 # Bring the whole stack up at every boot, retrying until SSM/ECR answer.
 cat > "${UNIT_DIR}/wavis-box.service" <<EOF
@@ -22,6 +25,7 @@ Requires=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+EnvironmentFile=-${HOST_ENV}
 ExecStart=/bin/bash ${REPO_DIR}/deploy/single-box-up.sh
 Restart=on-failure
 RestartSec=30
@@ -59,6 +63,7 @@ Description=Back up the Wavis Postgres database to S3
 
 [Service]
 Type=oneshot
+EnvironmentFile=-${HOST_ENV}
 ExecStart=/bin/bash -c 'S3_BACKUP_BUCKET=\$(grep -m1 "^BOX_BACKUP_BUCKET=" /etc/wavis/box.env | cut -d= -f2-) exec /bin/bash ${REPO_DIR}/deploy/pg-backup-s3.sh'
 EOF
 
@@ -76,7 +81,13 @@ EOF
 
 systemctl daemon-reload
 systemctl enable wavis-box.service
-systemctl enable --now wavis-idle-stop.timer wavis-backup.timer
+systemctl enable --now wavis-backup.timer
+# Lightsail bills a stopped instance in full, so its box never idle-stops.
+if [[ "$BOX_HOST" == "lightsail" ]]; then
+  systemctl disable --now wavis-idle-stop.timer
+else
+  systemctl enable --now wavis-idle-stop.timer
+fi
 
 # Automatic security updates (dnf-automatic on Amazon Linux 2023).
 bash "${REPO_DIR}/deploy/setup-unattended-upgrades.sh"

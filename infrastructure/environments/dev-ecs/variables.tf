@@ -363,3 +363,26 @@ variable "monthly_budget_usd" {
   type        = number
   default     = 15
 }
+
+# ── Lightsail box ───────────────────────────────────────────────────
+# The same single-box stack on a flat-rate Lightsail instance, whose bundle
+# includes 3 TB/month of transfer (EC2 bills internet egress per GB past the
+# 100 GB free tier). See lightsail_box.tf.
+
+variable "lightsail_box" {
+  description = "Create the Lightsail single box. Requires single_box = true. CloudFront keeps using the EC2 box until lightsail_origin_hostname is set."
+  type        = bool
+  default     = false
+}
+
+variable "lightsail_origin_hostname" {
+  description = "DNS name with an A record to the Lightsail box's static IP (DNS only, not proxied). When set with lightsail_box, both CloudFront origins point at it. Empty = the EC2 box."
+  type        = string
+  default     = ""
+}
+
+variable "lightsail_box_git_ref" {
+  description = "Branch the Lightsail box clones at first boot (later deploys check out the commit CI deploys). Only read when the box is created."
+  type        = string
+  default     = "dev"
+}
