@@ -25,7 +25,10 @@ fi
 
 [[ -f "$STATE" ]] || touch "$STATE"
 
-CALL_CONNECTIONS=$(ss -Htn state established '( sport = :7880 )' | wc -l)
+# Clients reach LiveKit through CloudFront, so a call shows up as a remote
+# peer on :7880. The backend's own LiveKit API link is loopback and always
+# open: ignore it, or the box never counts as idle.
+CALL_CONNECTIONS=$(ss -Htn state established '( sport = :7880 )' | awk '$4 !~ /^(127\.|\[::ffff:127\.|\[::1\])/' | wc -l)
 if (( CALL_CONNECTIONS > 0 )); then
   touch "$STATE"
   exit 0
