@@ -131,3 +131,8 @@ output "single_box_wake_url" {
 output "single_box_backup_bucket" {
   value = one(aws_s3_bucket.single_box_backups[*].bucket)
 }
+
+output "lightsail_box_static_ip" {
+  description = "Point the lightsail_origin_hostname A record here (DNS only, not proxied)."
+  value       = one(aws_lightsail_static_ip.box[*].ip_address)
+}
