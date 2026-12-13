@@ -1,16 +1,12 @@
 locals {
   backend_origin_id = "${local.project}-${local.env}-alb-origin"
   livekit_origin_id = "${local.project}-${local.env}-livekit-origin"
-
-  # The box CloudFront sends traffic to: the Lightsail one once its hostname is
-  # set (lightsail_box.tf), otherwise the EC2 one.
-  box_origin_hostname = local.lightsail && var.lightsail_origin_hostname != "" ? var.lightsail_origin_hostname : local.livekit_eip_hostname
 }
 
 resource "aws_cloudfront_distribution" "backend" {
   enabled         = true
   is_ipv6_enabled = true
-  comment         = "Wavis ${local.env} ECS backend + LiveKit signaling"
+  comment         = "Wavis ${local.env} backend + LiveKit signaling (Lightsail box)"
   tags            = local.tags
 
   # When enable_waf = true, attach the Terraform-managed WebACL.
@@ -29,7 +25,6 @@ resource "aws_cloudfront_distribution" "backend" {
     # mid-apply is what aborted a previous maintenance pass). Terraform now owns
     # the attribute again, so enable_waf is the single switch: false leaves the
     # distribution unprotected in dev, true recreates the WebACL from waf.tf.
-    # See docs/dev-cost-maintenance-runbook.md.
     ignore_changes = [price_class]
 
     # Prod safety net: refuse to plan if someone tries to deploy a prod
@@ -41,18 +36,17 @@ resource "aws_cloudfront_distribution" "backend" {
     }
   }
 
-  # ECS mode: the ALB. Single box: the backend on the box's port 3000. Paused:
-  # the (stopped) LiveKit host, so requests fail fast with a 5xx while the
-  # distribution -- and its *.cloudfront.net domain baked into shipped
-  # clients -- survives.
+  # Both origins are the box (lightsail_box.tf): the backend on 3000 and
+  # LiveKit signaling on 7880. The *.cloudfront.net domain is baked into
+  # shipped clients, so the distribution itself must survive any box move.
   origin {
-    domain_name         = local.active ? aws_lb.backend[0].dns_name : local.box_origin_hostname
+    domain_name         = var.box_origin_hostname
     origin_id           = local.backend_origin_id
-    connection_attempts = local.active || var.single_box ? 3 : 1
-    connection_timeout  = local.active || var.single_box ? 10 : 2
+    connection_attempts = 3
+    connection_timeout  = 10
 
     custom_origin_config {
-      http_port                = var.single_box ? var.backend_container_port : 80
+      http_port                = var.backend_container_port
       https_port               = 443
       origin_protocol_policy   = "http-only"
       origin_ssl_protocols     = ["TLSv1.2"]
@@ -77,7 +71,7 @@ resource "aws_cloudfront_distribution" "backend" {
   }
 
   origin {
-    domain_name = local.box_origin_hostname
+    domain_name = var.box_origin_hostname
     origin_id   = local.livekit_origin_id
 
     custom_origin_config {

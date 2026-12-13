@@ -12,18 +12,12 @@ REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONF_DIR="/etc/wavis"
 COMPOSE=(docker compose -p wavis -f "${REPO_DIR}/deploy/docker-compose.single-box.yml" --env-file "${CONF_DIR}/compose.env")
 
-# A Lightsail box has no EC2 instance metadata; its user_data writes the
-# region and where SSM put its credentials (lightsail_box.tf).
-if [[ -f "${CONF_DIR}/host.env" ]]; then
-  set -a
-  # shellcheck source=/dev/null
-  . "${CONF_DIR}/host.env"
-  set +a
-fi
-if [[ -z "${AWS_REGION:-}" ]]; then
-  TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
-  export AWS_REGION=$(curl -fsS -H "X-aws-ec2-metadata-token: ${TOKEN}" http://169.254.169.254/latest/meta-data/placement/region)
-fi
+# The box has no EC2 instance metadata; its user_data writes the region and
+# where SSM put its credentials (lightsail_box.tf).
+set -a
+# shellcheck source=/dev/null
+. "${CONF_DIR}/host.env"
+set +a
 BOX_PREFIX="/wavis/dev-single-box"
 
 install -d -m 0700 "$CONF_DIR"
@@ -48,7 +42,7 @@ install -m 600 /dev/null "${CONF_DIR}/compose.env"
 
 env_value() { grep -m1 "^$1=" "${CONF_DIR}/compose.env" | cut -d= -f2-; }
 
-# 3. LiveKit config: same template and substitution as ssm-deploy-livekit.sh.
+# 3. LiveKit config, rendered from deploy/livekit.prod.yaml.
 LIVEKIT_API_KEY=$(env_value LIVEKIT_API_KEY)
 LIVEKIT_API_SECRET=$(env_value LIVEKIT_API_SECRET)
 RENDER_TMP=$(mktemp)

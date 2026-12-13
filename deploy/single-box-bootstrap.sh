@@ -10,9 +10,8 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 UNIT_DIR="/etc/systemd/system"
-# Written only on a Lightsail box (infrastructure/.../lightsail_box.tf).
+# Region and SSM credentials path, written by user_data (lightsail_box.tf).
 HOST_ENV="/etc/wavis/host.env"
-BOX_HOST=$(grep -m1 "^BOX_HOST=" "$HOST_ENV" 2>/dev/null | cut -d= -f2- || true)
 
 # Bring the whole stack up at every boot, retrying until SSM/ECR answer.
 cat > "${UNIT_DIR}/wavis-box.service" <<EOF
@@ -35,28 +34,7 @@ TimeoutStartSec=600
 WantedBy=multi-user.target
 EOF
 
-cat > "${UNIT_DIR}/wavis-idle-stop.service" <<EOF
-[Unit]
-Description=Stop the Wavis box when nobody is in a call
-
-[Service]
-Type=oneshot
-ExecStart=/bin/bash ${REPO_DIR}/deploy/single-box-idle-stop.sh
-EOF
-
-cat > "${UNIT_DIR}/wavis-idle-stop.timer" <<EOF
-[Unit]
-Description=Check for an idle Wavis box every 5 minutes
-
-[Timer]
-OnBootSec=5min
-OnUnitActiveSec=5min
-
-[Install]
-WantedBy=timers.target
-EOF
-
-# Nightly dump while the box is up (it also dumps before every idle stop).
+# Nightly database dump.
 cat > "${UNIT_DIR}/wavis-backup.service" <<EOF
 [Unit]
 Description=Back up the Wavis Postgres database to S3
@@ -79,15 +57,14 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+# Retired with the EC2 box: Lightsail bills a stopped instance in full, so
+# the box never idle-stops. Remove units an older bootstrap installed.
+systemctl disable --now wavis-idle-stop.timer 2>/dev/null || true
+rm -f "${UNIT_DIR}/wavis-idle-stop.service" "${UNIT_DIR}/wavis-idle-stop.timer"
+
 systemctl daemon-reload
 systemctl enable wavis-box.service
 systemctl enable --now wavis-backup.timer
-# Lightsail bills a stopped instance in full, so its box never idle-stops.
-if [[ "$BOX_HOST" == "lightsail" ]]; then
-  systemctl disable --now wavis-idle-stop.timer
-else
-  systemctl enable --now wavis-idle-stop.timer
-fi
 
 # Automatic security updates (dnf-automatic on Amazon Linux 2023).
 bash "${REPO_DIR}/deploy/setup-unattended-upgrades.sh"

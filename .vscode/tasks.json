@@ -292,21 +292,6 @@
       "problemMatcher": []
     },
     {
-      "label": "Pytest: Workflow Validation",
-      "type": "shell",
-      "command": "python -m pytest tests/test_workflow.py -v",
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "group": "test",
-      "presentation": {
-        "reveal": "always",
-        "panel": "dedicated",
-        "clear": true
-      },
-      "problemMatcher": []
-    },
-    {
       "label": "Pytest: Health Integration",
       "type": "shell",
       "command": "python -m pytest tests/test_health_integration.py -v",
