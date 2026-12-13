@@ -44,7 +44,6 @@ __pycache__/
 *.pem
 *.pub
 wavis-deploy-key*
-infrastructure/environments/dev/wavis-deploy-key*
 
 # Agent memory tooling (local-only, never pushed)
 tools/agent-memory/

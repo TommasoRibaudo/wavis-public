@@ -500,17 +500,6 @@
     {
       "type": "debugpy",
       "request": "launch",
-      "name": "Pytest: Workflow Validation",
-      "module": "pytest",
-      "args": ["tests/test_workflow.py", "-v"],
-      "cwd": "${workspaceFolder}",
-      "console": "integratedTerminal",
-      "justMyCode": true,
-      "presentation": { "group": "6_python-terraform", "order": 1 }
-    },
-    {
-      "type": "debugpy",
-      "request": "launch",
       "name": "Pytest: Health Integration",
       "module": "pytest",
       "args": ["tests/test_health_integration.py", "-v"],
