@@ -37,6 +37,19 @@ ignore = [
     # only compiles on nightly. We build on stable (rust-toolchain.toml), so the
     # affected code is never compiled. Fixed in 5.1, which upstream has not adopted.
     "RUSTSEC-2026-0620",
+    # zip 0.6 / zstd 0.11: build-dependency of webrtc-sys-build only, used by its
+    # build script to unpack the prebuilt libwebrtc archive it downloads over HTTPS
+    # from LiveKit's GitHub releases. Never linked into any binary, never handles
+    # user input. webrtc-sys-build >= 0.3.16 drops them but fetches a newer
+    # libwebrtc that webrtc-sys 0.3.27 fails to link against (undefined webrtc::
+    # symbols on Linux). Remove these when the livekit crates are upgraded together.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    "RUSTSEC-2026-0403",
 ]
 
 # --- Licenses -------------------------------------------------------------
