@@ -357,7 +357,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # Node 24 bundles npm 11. npm 10.9.x (Node 22) crashes resolving this
+          # tree without a lockfile: "Cannot read properties of null (reading
+          # 'edgesOut')" in arborist #loadPeerSet. Matches local dev (Node 24).
+          node-version: 24
 
       - name: Cache npm dependencies
         uses: actions/cache@v4

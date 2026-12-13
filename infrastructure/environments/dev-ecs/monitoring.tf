@@ -14,7 +14,13 @@ resource "aws_sns_topic_subscription" "email" {
   endpoint  = var.alert_email
 }
 
+# NOTE: RDS alarm/dashboard dimensions must use aws_db_instance.postgres.identifier
+# ("wavis-dev-ecs-postgres"), NOT .id. Under AWS provider v5, .id returns the
+# DbiResourceId ("db-CEKDFR..."), which matches no AWS/RDS metric — alarms built on
+# it sit in INSUFFICIENT_DATA forever and look like coverage while providing none.
 resource "aws_cloudwatch_metric_alarm" "rds_cpu" {
+  count = local.active ? 1 : 0
+
   alarm_name          = "${local.project}-${local.env}-rds-cpu"
   alarm_description   = "RDS CPU utilization above 80 percent for 15 minutes"
   namespace           = "AWS/RDS"
@@ -26,7 +32,7 @@ resource "aws_cloudwatch_metric_alarm" "rds_cpu" {
   evaluation_periods  = 3
 
   dimensions = {
-    DBInstanceIdentifier = aws_db_instance.postgres.id
+    DBInstanceIdentifier = aws_db_instance.postgres[0].identifier
   }
 
   alarm_actions = [aws_sns_topic.alerts.arn]
@@ -36,18 +42,20 @@ resource "aws_cloudwatch_metric_alarm" "rds_cpu" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "rds_memory" {
+  count = local.active ? 1 : 0
+
   alarm_name          = "${local.project}-${local.env}-rds-memory"
-  alarm_description   = "RDS freeable memory below 256 MB for 10 minutes"
+  alarm_description   = "RDS freeable memory below ${floor(var.rds_freeable_memory_alarm_threshold_bytes / 1048576)} MB for 10 minutes"
   namespace           = "AWS/RDS"
   metric_name         = "FreeableMemory"
   statistic           = "Average"
   comparison_operator = "LessThanThreshold"
-  threshold           = 268435456
+  threshold           = var.rds_freeable_memory_alarm_threshold_bytes
   period              = 300
   evaluation_periods  = 2
 
   dimensions = {
-    DBInstanceIdentifier = aws_db_instance.postgres.id
+    DBInstanceIdentifier = aws_db_instance.postgres[0].identifier
   }
 
   alarm_actions = [aws_sns_topic.alerts.arn]
@@ -57,6 +65,8 @@ resource "aws_cloudwatch_metric_alarm" "rds_memory" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "rds_connections" {
+  count = local.active ? 1 : 0
+
   alarm_name          = "${local.project}-${local.env}-rds-connections"
   alarm_description   = "RDS database connections above expected dev threshold"
   namespace           = "AWS/RDS"
@@ -68,7 +78,31 @@ resource "aws_cloudwatch_metric_alarm" "rds_connections" {
   evaluation_periods  = 2
 
   dimensions = {
-    DBInstanceIdentifier = aws_db_instance.postgres.id
+    DBInstanceIdentifier = aws_db_instance.postgres[0].identifier
+  }
+
+  alarm_actions = [aws_sns_topic.alerts.arn]
+  ok_actions    = [aws_sns_topic.alerts.arn]
+
+  tags = local.tags
+}
+
+resource "aws_cloudwatch_metric_alarm" "rds_cpu_credit_balance_low" {
+  count = local.active && var.rds_cpu_credit_alarm_enabled ? 1 : 0
+
+  alarm_name          = "${local.project}-${local.env}-rds-cpu-credits-low"
+  alarm_description   = "RDS CPU credit balance is low on the burstable dev database"
+  namespace           = "AWS/RDS"
+  metric_name         = "CPUCreditBalance"
+  statistic           = "Minimum"
+  comparison_operator = "LessThanThreshold"
+  threshold           = var.rds_cpu_credit_balance_alarm_threshold
+  period              = 300
+  evaluation_periods  = 2
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    DBInstanceIdentifier = aws_db_instance.postgres[0].identifier
   }
 
   alarm_actions = [aws_sns_topic.alerts.arn]
@@ -169,6 +203,8 @@ resource "aws_cloudwatch_metric_alarm" "livekit_network_out" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "backend_memory_high" {
+  count = local.active ? 1 : 0
+
   alarm_name          = "${local.project}-${local.env}-backend-memory"
   alarm_description   = "Backend ECS memory utilization above threshold for 10 minutes"
   namespace           = "AWS/ECS"
@@ -181,7 +217,7 @@ resource "aws_cloudwatch_metric_alarm" "backend_memory_high" {
 
   dimensions = {
     ClusterName = aws_ecs_cluster.backend.name
-    ServiceName = aws_ecs_service.backend.name
+    ServiceName = aws_ecs_service.backend[0].name
   }
 
   alarm_actions = [aws_sns_topic.alerts.arn]
@@ -191,6 +227,8 @@ resource "aws_cloudwatch_metric_alarm" "backend_memory_high" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "backend_target_5xx" {
+  count = local.active ? 1 : 0
+
   alarm_name          = "${local.project}-${local.env}-backend-target-5xx"
   alarm_description   = "Backend target 5XX responses exceeded threshold over 5 minutes"
   namespace           = "AWS/ApplicationELB"
@@ -202,7 +240,7 @@ resource "aws_cloudwatch_metric_alarm" "backend_target_5xx" {
   evaluation_periods  = 1
 
   dimensions = {
-    LoadBalancer = aws_lb.backend.arn_suffix
+    LoadBalancer = aws_lb.backend[0].arn_suffix
     TargetGroup  = aws_lb_target_group.backend.arn_suffix
   }
 
@@ -213,6 +251,8 @@ resource "aws_cloudwatch_metric_alarm" "backend_target_5xx" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "cloudfront_5xx" {
+  count = local.active ? 1 : 0
+
   alarm_name          = "${local.project}-${local.env}-cloudfront-5xx-rate"
   alarm_description   = "CloudFront 5XX error rate above threshold over 5 minutes"
   namespace           = "AWS/CloudFront"
@@ -233,6 +273,8 @@ resource "aws_cloudwatch_metric_alarm" "cloudfront_5xx" {
 }
 
 resource "aws_cloudwatch_dashboard" "dev_ops" {
+  count = local.active ? 1 : 0
+
   dashboard_name = "${local.project}-${local.env}-ops"
 
   dashboard_body = jsonencode({
@@ -259,7 +301,7 @@ resource "aws_cloudwatch_dashboard" "dev_ops" {
           region  = var.region
           stacked = false
           metrics = [
-            ["AWS/ECS", "CPUUtilization", "ClusterName", aws_ecs_cluster.backend.name, "ServiceName", aws_ecs_service.backend.name],
+            ["AWS/ECS", "CPUUtilization", "ClusterName", aws_ecs_cluster.backend.name, "ServiceName", aws_ecs_service.backend[0].name],
             [".", "MemoryUtilization", ".", ".", ".", "."]
           ]
         }
@@ -276,7 +318,7 @@ resource "aws_cloudwatch_dashboard" "dev_ops" {
           region  = var.region
           stacked = false
           metrics = [
-            ["AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", aws_lb.backend.arn_suffix, "TargetGroup", aws_lb_target_group.backend.arn_suffix],
+            ["AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", aws_lb.backend[0].arn_suffix, "TargetGroup", aws_lb_target_group.backend.arn_suffix],
             [".", "UnHealthyHostCount", ".", ".", ".", "."],
             [".", "HTTPCode_Target_5XX_Count", ".", ".", ".", "."]
           ]
@@ -312,9 +354,10 @@ resource "aws_cloudwatch_dashboard" "dev_ops" {
           region  = var.region
           stacked = false
           metrics = [
-            ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", aws_db_instance.postgres.id],
+            ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", aws_db_instance.postgres[0].identifier],
             [".", "DatabaseConnections", ".", "."],
-            [".", "FreeableMemory", ".", "."]
+            [".", "FreeableMemory", ".", "."],
+            [".", "CPUCreditBalance", ".", "."]
           ]
         }
       },

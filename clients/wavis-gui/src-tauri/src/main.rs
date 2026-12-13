@@ -287,18 +287,8 @@ mod screen_recording_auth {
 
     #[tauri::command]
     pub fn ensure_screen_recording_access() -> Result<ScreenRecordingAccessStatus, String> {
-        // CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess were
-        // added in macOS 10.15. Both symbols are weak-linked; on older macOS
-        // they resolve to NULL. Before Catalina there was no Screen Recording
-        // permission system, so capture was always implicitly allowed.
-        if (CGPreflightScreenCaptureAccess as *const ()).is_null() {
-            return Ok(ScreenRecordingAccessStatus {
-                authorized: true,
-                prompt_shown: false,
-                restart_required: false,
-            });
-        }
-
+        // CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess are
+        // available since macOS 10.15, which is our minimum deployment target.
         let already_authorized = unsafe { CGPreflightScreenCaptureAccess() };
         if already_authorized {
             return Ok(ScreenRecordingAccessStatus {
@@ -457,6 +447,17 @@ fn main() {
     let log_layer = bug_report::build_bug_report_log_layer(log_buffer.clone());
 
     let mut builder = tauri::Builder::default();
+
+    // Embedded WebDriver server for the e2e-tooling harness (issue #297).
+    // The Cargo feature makes the plugin available, while the runtime flag
+    // is set only by @wdio/tauri-service's embedded provider. Linux uses the
+    // external provider; registering the embedded server there would contend
+    // with WebKitWebDriver for native port 4445 and make the app exit before
+    // tauri-driver can create a session.
+    #[cfg(feature = "e2e-webdriver")]
+    if matches!(std::env::var("WDIO_EMBEDDED_SERVER").as_deref(), Ok("true")) {
+        builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
+    }
 
     // Single-instance lock (#323): scoped to the effective auth-store name so
     // PR #292's two-real-GUI-instance e2e capability (each launch with a

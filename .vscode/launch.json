@@ -549,32 +549,41 @@
     {
       "type": "node-terminal",
       "request": "launch",
-      "name": "Test: GUI E2E (Playwright)",
+      "name": "Test: GUI E2E (WebdriverIO)",
       // Brings the docker stack up — rebuilt with test-no-rate-limits and
       // raised auth register/recover limits (see "Ensure E2E Backend Stack"
-      // in tasks.json) — and waits for /health before running. postDebugTask
-      // rebuilds the backend back to normal afterward either way, so the
-      // shared local dev backend never stays rate-limit-free.
+      // in tasks.json) — installs e2e-tooling's own npm deps (isolated
+      // package.json, absent in a fresh checkout/worktree), seeds a
+      // multi-use closed-alpha invite so REST auth seeding never dies with
+      // "ALPHA_INVITE_CODE must be set", and waits for /health before
+      // running (see "E2E Stack Ready" in tasks.json for the full chain).
+      // postDebugTask rebuilds the backend back to normal afterward either
+      // way, so the shared local dev backend never stays rate-limit-free.
       "preLaunchTask": "E2E Stack Ready",
       "postDebugTask": "Restore Normal Backend",
       "command": "npm run test",
       "cwd": "${workspaceFolder}/clients/wavis-gui/e2e-tooling",
+      "env": {
+        "ALPHA_INVITE_CODE": "E2EALPHA174"
+      },
       "presentation": { "group": "7_gui-tauri", "order": 1 }
     },
     {
       "type": "node-terminal",
       "request": "launch",
       "name": "Build GUI Debug Exe (for E2E tests)",
-      "command": "npx tauri build --debug",
-      "cwd": "${workspaceFolder}/clients/wavis-gui",
-      // Both vars are REQUIRED for e2e (see e2e-tooling/README.md). Without
-      // them the exe reads the developer's real wavis-auth.json and the
-      // live-backend specs drive the real session (log it out, hang on the
-      // missing insecure-TLS toggle). Never build the e2e exe without these.
-      "env": {
-        "VITE_ALLOW_INSECURE_TLS": "true",
-        "VITE_AUTH_STORE_NAME": "wavis-auth-e2e.json"
-      },
+      // Wraps `npx tauri build --debug --features e2e-webdriver --config
+      // tauri.e2e.conf.json --no-bundle` and bakes in all four required env
+      // vars (VITE_ALLOW_INSECURE_TLS/VITE_AUTH_STORE_NAME/
+      // VITE_ALLOW_SERVER_OVERRIDE/VITE_DIAGNOSTICS) plus the feature-gated
+      // WebDriver capability dance — see e2e-tooling/README.md's "Build the
+      // app to test against". A raw `tauri build --debug` here would omit
+      // the e2e-webdriver Cargo feature, so the resulting exe has no
+      // embedded WebDriver server and "Test: GUI E2E" can't drive it on
+      // Windows.
+      "preLaunchTask": "Ensure E2E Tooling Deps",
+      "command": "npm run build:app",
+      "cwd": "${workspaceFolder}/clients/wavis-gui/e2e-tooling",
       "presentation": { "group": "7_gui-tauri", "order": 2 }
     },
 

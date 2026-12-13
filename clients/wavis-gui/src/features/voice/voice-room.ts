@@ -621,7 +621,7 @@ export function shareButtonLabel(
   sharePermission: 'anyone' | 'host_only',
   selfIsHost: boolean,
 ): string {
-  if (selfSharing) return '/stopshare';
+  if (selfSharing) return '/stop-share';
   if (shareEnabled) return '/share';
   if (sharePermission === 'host_only' && !selfIsHost) return '/share (host only)';
   return '/share';
@@ -1806,7 +1806,9 @@ function appendCameraSystemEvent(message: string): void {
 function cameraErrorMessage(error: CameraStartError): string {
   switch (error.kind) {
     case 'permission_denied':
-      return 'camera permission denied';
+      return isMacPlatform()
+        ? 'Camera access denied. Enable it in System Settings > Privacy & Security > Camera, then try again.'
+        : 'camera permission denied';
     case 'device_unavailable':
       return 'camera device unavailable';
     case 'device_in_use':
@@ -3293,21 +3295,21 @@ function dispatchMessage(raw: unknown): void {
             id: makeEventId(),
             timestamp: timestamp(),
             type: 'passthrough',
-            message: `set ${newPassthrough.label}`,
+            message: `Passthrough turned on for rooms ${newPassthrough.label}`,
           });
         } else if (wasActive && !isActive) {
           appendEvent({
             id: makeEventId(),
             timestamp: timestamp(),
             type: 'passthrough',
-            message: `cleared`,
+            message: `Passthrough turned off for rooms ${previousPassthrough.label}`,
           });
         } else if (pairChanged) {
           appendEvent({
             id: makeEventId(),
             timestamp: timestamp(),
             type: 'passthrough',
-            message: `set ${newPassthrough.label}`,
+            message: `Passthrough turned on for rooms ${newPassthrough.label}`,
           });
         }
       }

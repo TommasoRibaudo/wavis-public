@@ -90,6 +90,7 @@ The CloudWatch dashboard name is also exported from Terraform as:
 - `rds.tf` — managed PostgreSQL
 - `ssm.tf` — config and secret parameters
 - `outputs.tf` — IDs, endpoints, and the CloudWatch dashboard name
+- `pause.ps1` / `resume.ps1` — pause and resume the environment (see below)
 
 ## Usage
 
@@ -100,6 +101,71 @@ terraform init
 terraform plan
 terraform apply
 ```
+
+## Pausing the Environment
+
+`paused = true` in `terraform.tfvars` removes the always-on cost (ALB, ECS
+service + task definition, RDS, and the alarms/dashboard that reference them)
+while keeping everything that is free or hard to recreate:
+
+- the CloudFront distribution — its `*.cloudfront.net` domain is baked into
+  shipped GUI builds via `VITE_DEFAULT_SERVER_URL`; while paused its default
+  origin points at the stopped LiveKit host, so requests fail fast with a 5xx
+- the LiveKit EIP (same public IP on resume) and the LiveKit instance, stopped
+- VPC, security groups, IAM/OIDC roles, SSM parameters, ECR images, ECS cluster
+
+Don't flip the variable by hand — use the scripts:
+
+```powershell
+.\pause.ps1    # backs up SSM to ~\wavis-backups, disables deletion protection,
+               # destroys with a dated RDS final snapshot, stops LiveKit, and
+               # records paused / backend_image_tag / rds_restore_snapshot_identifier
+.\resume.ps1   # paused = false + apply: restores RDS from that snapshot and
+               # recreates the ALB/ECS service on the image running at pause time
+```
+
+Both run interactive `terraform apply`, so review each plan. While paused, the
+backend deploy workflow fails (no ECS service) and `rds_restore_snapshot_identifier`
+is ignored on an existing database (`lifecycle.ignore_changes`). Delete old
+`*-final-*` RDS snapshots once a resume is verified.
+
+## Single Box (cheapest layout, one small group)
+
+`single_box = true` replaces the ALB, ECS service and RDS with one EC2 instance
+running backend + LiveKit + Postgres + Redis (`single_box.tf`,
+`deploy/docker-compose.single-box.yml`). It costs about $7–11 a month and keeps
+the same CloudFront URL, so shipped clients need no new build.
+
+- **Instance**: the `aws_instance.livekit` resource (`create_livekit_instance =
+  true`), a persistent Spot `t3a.small` (`single_box_spot`) that *stops* on
+  interruption. It uses standard CPU credits, so it never bills burst.
+- **Access**: TCP 3000 and 7880 accept traffic only from CloudFront's
+  origin-facing prefix list. Media ports (7881, 3478, 30000–40000/udp,
+  51000–51100/udp) are open, as LiveKit requires. Postgres and Redis listen on
+  loopback only. There is no SSH; use SSM Session Manager.
+- **Boot**: user_data installs Docker and a pinned, checksummed Compose, clones
+  `dev`, and runs `deploy/single-box-bootstrap.sh`. Its systemd units run
+  `deploy/single-box-up.sh` at every boot, which renders SSM into
+  `/etc/wavis/*.env` (0600), pulls the image tag stored in
+  `/wavis/dev-single-box/BACKEND_IMAGE_TAG` and starts the stack.
+- **Config**: backend env comes from `local.config` through the Terraform-owned
+  `/wavis/dev-single-box/backend.env`. Secrets still come from `/wavis/dev/*`.
+- **Idle stop**: `deploy/single-box-idle-stop.sh` runs every 5 minutes. After
+  `idle_stop_minutes` with no LiveKit signaling connection on :7880 (nobody in
+  a call), it dumps Postgres to S3 and stops the instance.
+- **Wake link**: `terraform output -raw single_box_wake_url` is a Lambda URL
+  that starts the box. Give it to the group. Without the token it returns 404.
+- **Backups**: a nightly `pg_dump` plus one on every idle stop go to the
+  `single_box_backup_bucket` output, which keeps them for 14 days.
+- **Deploys**: set the repo variable `WAVIS_DEV_TOPOLOGY=single_box` and
+  `LIVEKIT_INSTANCE_ID` to the box. `deploy-dev-ec2.yml` then pushes the image,
+  writes the tag to SSM and, if the box is running, re-runs
+  `single-box-up.sh` on it over SSM (with rollback on smoke failure). A stopped
+  box picks the new tag up at its next boot.
+- **Budget**: setting `alert_email` adds an AWS Budget on `Project=wavis`
+  (`monthly_budget_usd`).
+
+`pause.ps1` / `resume.ps1` refuse to run in this mode.
 
 ## Notes
 
@@ -127,7 +193,39 @@ terraform apply
 - The current baseline uses a single NAT gateway for simplicity and cost control. If cross-AZ egress resilience becomes important, split to one NAT per AZ later.
 - `livekit_public_hostname` is stored as config so the backend can reference the
   existing dev LiveKit endpoint while LiveKit remains on EC2.
-- The default LiveKit prod host size is `c7a.large`, reflecting the benchmark result that `t3.small` saturates CPU under the target 5-room profile.
+- The `livekit_instance_type` default of `c7a.large` is the **prod** sizing, from the
+  benchmark result that `t3.small` saturates CPU under the target 5-room profile. It does
+  **not** describe dev: with `create_livekit_instance = false`, `livekit.tf` reads the host
+  through a `data "aws_instance"` and never applies an instance type, so the variable is
+  inert and the running dev host is a `t3.small` no matter what tfvars says. Do not read
+  that value as the dev host size.
+- RDS runs `db.t4g.micro` in dev, sized from 14 days of CloudWatch (3.5% avg / 6.0% max CPU,
+  8 peak connections against an app pool hardcoded to 10 in `wavis-backend/src/main.rs`).
+  Two consequences worth knowing before touching it: the burst baseline is 10% rather than
+  the 20% a `db.t4g.small` gets — watched by the `rds-cpu-credits-low` alarm — and
+  `FreeableMemory` settles near ~300 MB, which is why
+  `rds_freeable_memory_alarm_threshold_bytes` is 128 MB in dev instead of the 256 MB default.
+  Both alarm thresholds must be re-checked if the class changes again.
+- The backend task is `256` CPU units / `1024` MiB. The CPU number has ~6x headroom against
+  the observed peak. The memory number is deliberately **not** halved to match: Argon2id is
+  configured at 64 MiB per hash (`wavis-backend/src/auth/phrase.rs`) and hashing is not
+  wrapped in `spawn_blocking`, so concurrent register/recover requests each hold 64 MiB.
+  512 MiB would OOM at roughly 7 concurrent hashes. Idle memory utilization cannot see that
+  cliff, and the smoke test's two registrations are sequential — so neither is evidence that
+  the memory is safe to trim.
+- Changing `backend_task_cpu` or `backend_task_memory` registers a new task definition
+  revision but does **not** roll it out — `aws_ecs_service.backend` has
+  `ignore_changes = [task_definition]`. **Roll it out with the CI deploy workflow, not
+  with `aws ecs update-service --task-definition`.** Terraform's task definition
+  hardcodes `image = "<repo>:${var.backend_image_tag}"` (default `latest`), and CI
+  pushes only SHA tags — nothing ever refreshes `latest`, so every Terraform-registered
+  revision points at a stale image that still pulls and still passes health checks.
+  Pointing the service at one silently downgrades the backend. The CI workflow resolves
+  the family to its latest ACTIVE revision (picking up the new cpu/memory) and overrides
+  the image with a fresh build, which is the only path that gets both right.
+- Dev runs with `enable_waf = false`. `waf.tf` recreates a Terraform-managed WebACL when it
+  is flipped back on, and the `precondition` in `cloudfront.tf` refuses to plan a
+  prod/production environment with WAF disabled.
 - `ops_dashboard_name` exposes the shared CloudWatch dashboard for day-to-day
   ECS, edge, RDS, and LiveKit checks.
 - `aws_ecs_service.backend` ignores `task_definition` drift so CI can own
