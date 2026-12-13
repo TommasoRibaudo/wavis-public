@@ -615,6 +615,9 @@ export async function rotatePhrase(currentPhrase: string, newPhrase: string): Pr
 
 // --- WS Pre-Auth Ticket (exported) ---
 
+/** The server rejected our access token for a WS ticket (expired or revoked session). */
+export class WsTicketUnauthorizedError extends Error {}
+
 /**
  * Mint a short-lived, one-use ticket for the /ws upgrade (closed-alpha
  * pre-auth gate, issue #267/#268). Bearer-authenticated REST call; the raw
@@ -642,6 +645,9 @@ export async function fetchWsTicket(): Promise<string> {
     });
   }
 
+  if (res.status === 401) {
+    throw new WsTicketUnauthorizedError('WS ticket rejected -- server returned 401');
+  }
   if (!res.ok) {
     throw new Error(`Failed to fetch WS ticket -- server returned ${res.status}`);
   }
