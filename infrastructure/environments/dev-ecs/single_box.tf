@@ -302,6 +302,22 @@ resource "aws_lambda_function_url" "wake" {
   authorization_type = "NONE"
 }
 
+# A public function URL needs two resource-policy statements: InvokeFunctionUrl
+# and InvokeFunction limited to calls made through the URL. AWS provider 5.x adds
+# only the first when it creates the URL (6.x adds both), so without this every
+# wake link answered 403 before the function ever ran. aws_lambda_permission in
+# 5.x cannot express the InvokedViaFunctionUrl condition, hence the CLI call.
+# Drop this once the provider is on 6.x.
+resource "terraform_data" "wake_url_invoke_permission" {
+  count = var.single_box ? 1 : 0
+
+  triggers_replace = [aws_lambda_function_url.wake[0].url_id]
+
+  provisioner "local-exec" {
+    command = "aws lambda add-permission --region ${var.region} --function-name ${aws_lambda_function.wake[0].function_name} --statement-id FunctionURLAllowInvokeAction --action lambda:InvokeFunction --principal=* --invoked-via-function-url"
+  }
+}
+
 # ---------- Spend guard ----------
 
 resource "aws_budgets_budget" "wavis" {
