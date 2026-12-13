@@ -38,15 +38,15 @@ resource "aws_acm_certificate_validation" "backend" {
 }
 
 resource "aws_route53_record" "backend_alias" {
-  count = local.use_route53 && var.backend_public_hostname != "" ? 1 : 0
+  count = local.active && local.use_route53 && var.backend_public_hostname != "" ? 1 : 0
 
   zone_id = var.route53_hosted_zone_id
   name    = var.backend_public_hostname
   type    = "A"
 
   alias {
-    name                   = aws_lb.backend.dns_name
-    zone_id                = aws_lb.backend.zone_id
+    name                   = aws_lb.backend[0].dns_name
+    zone_id                = aws_lb.backend[0].zone_id
     evaluate_target_health = true
   }
 }

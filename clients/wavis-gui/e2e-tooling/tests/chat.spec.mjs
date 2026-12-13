@@ -9,7 +9,7 @@ import {
   SERVER_URL,
   waitForBackendHealth,
   seedChannelWithInvite,
-  registerViaUi,
+  registerAndLoginViaUi,
   joinChannelViaUi,
   enterChannelRoom,
   leaveRoomIfActive,
@@ -27,25 +27,20 @@ test('chat messages are exchanged between the GUI and a second participant', asy
   const channelName = `e2e-chat-${suffix}`;
   const { owner, channel, invite } = await seedChannelWithInvite(channelName);
 
-  const main = app.page();
+  const main = await app.page();
   await leaveRoomIfActive(main);
-  const pathname = new URL(main.url()).pathname;
+  const pathname = new URL(await main.url()).pathname;
 
   if (pathname.startsWith('/login') || pathname.startsWith('/setup')) {
-    await registerViaUi(main, {
-      username: `e2e-chat-gui-${suffix}`,
-      password: `e2e-password-${suffix}`,
-      serverUrl: SERVER_URL,
-    });
+    await registerAndLoginViaUi(main, { serverUrl: SERVER_URL });
   }
 
   await joinChannelViaUi(main, invite.code);
   await enterChannelRoom(main, channelName);
 
-  const peer = spawnPeer();
+  const peer = await spawnPeer({ accessToken: owner.access_token });
   try {
     await joinVoiceAsPeer(peer, {
-      accessToken: owner.access_token,
       channelId: channel.channel_id,
       displayName: 'PeerBot',
     });

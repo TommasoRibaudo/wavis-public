@@ -11,10 +11,17 @@ workspace = true
 test-metrics = []
 concurrency-stress = []
 test-support = []
+# Effectively-unlimited rate limiters/temp-bans for local e2e testing only.
+# NEVER enable in a production build — see security.md.
+test-no-rate-limits = []
 
 [[bin]]
 name = "wavis-backend"
 path = "src/main.rs"
+
+[[bin]]
+name = "alpha-invite-admin"
+path = "src/bin/alpha-invite-admin.rs"
 
 [lib]
 name = "wavis_backend"
@@ -48,6 +55,7 @@ aes-gcm = "0.10"
 reqwest = { version = "0.12", features = ["json"] }
 zeroize = { version = "1", features = ["derive"] }
 dotenvy = "0.15"
+clap = { version = "4", features = ["derive"] }
 
 [target.'cfg(not(windows))'.dependencies]
 aws-config = { version = "1", features = ["behavior-version-latest"] }

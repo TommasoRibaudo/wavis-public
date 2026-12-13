@@ -26,6 +26,8 @@ mod external_share_helper;
 #[cfg(target_os = "linux")]
 mod linux_mic;
 #[cfg(target_os = "windows")]
+mod repaint;
+#[cfg(target_os = "windows")]
 mod taskbar_toolbar;
 #[cfg(not(target_os = "linux"))]
 mod external_share_helper {
@@ -285,18 +287,8 @@ mod screen_recording_auth {
 
     #[tauri::command]
     pub fn ensure_screen_recording_access() -> Result<ScreenRecordingAccessStatus, String> {
-        // CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess were
-        // added in macOS 10.15. Both symbols are weak-linked; on older macOS
-        // they resolve to NULL. Before Catalina there was no Screen Recording
-        // permission system, so capture was always implicitly allowed.
-        if (CGPreflightScreenCaptureAccess as *const ()).is_null() {
-            return Ok(ScreenRecordingAccessStatus {
-                authorized: true,
-                prompt_shown: false,
-                restart_required: false,
-            });
-        }
-
+        // CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess are
+        // available since macOS 10.15, which is our minimum deployment target.
         let already_authorized = unsafe { CGPreflightScreenCaptureAccess() };
         if already_authorized {
             return Ok(ScreenRecordingAccessStatus {
@@ -454,7 +446,39 @@ fn main() {
     crash_handler::install(log_buffer.clone());
     let log_layer = bug_report::build_bug_report_log_layer(log_buffer.clone());
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    // Embedded WebDriver server for the e2e-tooling harness (issue #297).
+    // The Cargo feature makes the plugin available, while the runtime flag
+    // is set only by @wdio/tauri-service's embedded provider. Linux uses the
+    // external provider; registering the embedded server there would contend
+    // with WebKitWebDriver for native port 4445 and make the app exit before
+    // tauri-driver can create a session.
+    #[cfg(feature = "e2e-webdriver")]
+    if matches!(std::env::var("WDIO_EMBEDDED_SERVER").as_deref(), Ok("true")) {
+        builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
+    }
+
+    // Single-instance lock (#323): scoped to the effective auth-store name so
+    // PR #292's two-real-GUI-instance e2e capability (each launch with a
+    // distinct WAVIS_AUTH_STORE_NAME) keeps working. The plugin only forwards
+    // the second launch's argv/cwd to the already-running instance's
+    // callback, not its env vars, so a live two-way key comparison isn't
+    // possible. Instead each process independently decides whether to join
+    // the OS-level lock based on its OWN store key: e2e instances (non-empty
+    // override) never register the plugin and stay invisible to it, while
+    // two real default-store launches (no override, the normal end-user
+    // case) lock against each other as intended.
+    #[cfg(desktop)]
+    if get_auth_store_name().is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(vis) = app.try_state::<tray::WindowVisibility>() {
+                let _ = tray::show_main_window(app.clone(), vis);
+            }
+        }));
+    }
+
+    builder
         .plugin(
             tauri_plugin_log::Builder::new()
                 // Global minimum is always Info so the ring buffer captures
@@ -483,6 +507,13 @@ fn main() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // Off by default (Windows registry Run key / macOS LaunchAgent /
+        // Linux desktop autostart file) — the frontend enables it only
+        // after the user opts in (see DeviceSetup step 4, Settings toggle).
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .manage(KeyringCache::new())
         .manage(media::MediaState::new())
         .manage(external_share_helper::ExternalShareHelperState::new())
@@ -512,6 +543,9 @@ fn main() {
                 if let Err(err) = taskbar_toolbar::setup_taskbar_toolbar(app) {
                     log::warn!("wavis: taskbar toolbar unavailable: {err}");
                 }
+
+                #[cfg(target_os = "windows")]
+                repaint::start_periodic_nudge(app.handle().clone());
             }
 
             #[cfg(target_os = "linux")]
@@ -566,6 +600,14 @@ fn main() {
                     }
                 }
                 tauri::WindowEvent::Focused(focused) => {
+                    #[cfg(target_os = "windows")]
+                    if *focused && repaint::is_repaint_nudge_target(window.label()) {
+                        if let Some(webview_window) =
+                            window.app_handle().get_webview_window(window.label())
+                        {
+                            repaint::nudge_repaint(&webview_window);
+                        }
+                    }
                     if window.label() == "main" {
                         let app = window.app_handle();
                         if let Some(vis) = app.try_state::<tray::WindowVisibility>() {
@@ -599,6 +641,7 @@ fn main() {
             store_token,
             get_token,
             delete_token,
+            get_auth_store_name,
             set_peer_volume,
             set_master_volume,
             set_audio_device,
@@ -910,6 +953,20 @@ const KEYRING_SERVICE: &str = "com.wavis.gui";
 /// same machine — driver.mjs sets WAVIS_KEYRING_SERVICE per-launch.
 fn keyring_service() -> String {
     std::env::var("WAVIS_KEYRING_SERVICE").unwrap_or_else(|_| KEYRING_SERVICE.to_string())
+}
+
+/// Runtime override for the Tauri store filename, read by auth.ts on top of
+/// its build-time VITE_AUTH_STORE_NAME fallback. Exists so two Playwright-
+/// driven live-backend e2e instances launched from the SAME debug exe
+/// (clients/wavis-gui/e2e-tooling's driver.mjs launchApp) can each point at a
+/// distinct auth store file instead of racing last-writer-wins on one — see
+/// driver.mjs's `authStoreName` option. `None` (unset or empty) means "no
+/// override", so a normal launch is unaffected.
+#[tauri::command]
+fn get_auth_store_name() -> Option<String> {
+    std::env::var("WAVIS_AUTH_STORE_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 /// In-memory cache for keyring values.

@@ -50,6 +50,8 @@ resource "aws_ecs_cluster_capacity_providers" "backend" {
 }
 
 resource "aws_lb" "backend" {
+  count = local.active ? 1 : 0
+
   name               = "${local.project}-${local.env}-backend"
   internal           = false
   load_balancer_type = "application"
@@ -57,7 +59,7 @@ resource "aws_lb" "backend" {
   subnets            = [for subnet in aws_subnet.public : subnet.id]
   idle_timeout       = var.backend_alb_idle_timeout_seconds
 
-  enable_deletion_protection = true
+  enable_deletion_protection = var.deletion_protection_enabled
 
   tags = merge(local.tags, {
     Name = "${local.project}-${local.env}-backend-alb"
@@ -89,9 +91,9 @@ resource "aws_lb_target_group" "backend" {
 }
 
 resource "aws_lb_listener" "backend_http" {
-  count = var.backend_enable_https ? 0 : 1
+  count = local.active && !var.backend_enable_https ? 1 : 0
 
-  load_balancer_arn = aws_lb.backend.arn
+  load_balancer_arn = aws_lb.backend[0].arn
   port              = 80
   protocol          = "HTTP"
 
@@ -102,9 +104,9 @@ resource "aws_lb_listener" "backend_http" {
 }
 
 resource "aws_lb_listener" "backend_https" {
-  count = var.backend_enable_https ? 1 : 0
+  count = local.active && var.backend_enable_https ? 1 : 0
 
-  load_balancer_arn = aws_lb.backend.arn
+  load_balancer_arn = aws_lb.backend[0].arn
   port              = 443
   protocol          = "HTTPS"
   ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
@@ -126,6 +128,8 @@ resource "aws_lb_listener" "backend_https" {
 }
 
 resource "aws_ecs_task_definition" "backend" {
+  count = local.active ? 1 : 0
+
   family                   = "${local.project}-${local.env}-backend"
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
@@ -147,7 +151,7 @@ resource "aws_ecs_task_definition" "backend" {
       command = [
         "/bin/sh",
         "-lc",
-        "export DATABASE_URL=\"postgres://${var.rds_master_username}:$${RDS_MASTER_PASSWORD}@${aws_db_instance.postgres.address}:${aws_db_instance.postgres.port}/${var.rds_db_name}\" && exec /usr/local/bin/wavis-backend"
+        "export DATABASE_URL=\"postgres://${var.rds_master_username}:$${RDS_MASTER_PASSWORD}@${aws_db_instance.postgres[0].address}:${aws_db_instance.postgres[0].port}/${var.rds_db_name}\" && exec /usr/local/bin/wavis-backend"
       ]
       portMappings = [
         {
@@ -203,13 +207,20 @@ resource "aws_ecs_task_definition" "backend" {
 }
 
 resource "aws_ecs_service" "backend" {
+  count = local.active ? 1 : 0
+
   name                              = "${local.project}-${local.env}-backend"
   cluster                           = aws_ecs_cluster.backend.id
-  task_definition                   = aws_ecs_task_definition.backend.arn
+  task_definition                   = aws_ecs_task_definition.backend[0].arn
   desired_count                     = var.backend_desired_count
   health_check_grace_period_seconds = var.backend_health_check_grace_period_seconds
   enable_execute_command            = true
   wait_for_steady_state             = false
+
+  # Without this, the service's own tags don't propagate to the Fargate tasks
+  # it runs -- task-hour cost then shows up untagged in Cost Explorer even
+  # though the service/cluster/task-def are all tagged. See doc/aws_costs/.
+  propagate_tags = "SERVICE"
 
   capacity_provider_strategy {
     capacity_provider = "FARGATE_SPOT"
@@ -258,17 +269,17 @@ resource "aws_ecs_service" "backend" {
 }
 
 resource "aws_appautoscaling_target" "backend" {
-  count = var.backend_autoscaling_enabled ? 1 : 0
+  count = local.active && var.backend_autoscaling_enabled ? 1 : 0
 
   max_capacity       = var.backend_autoscaling_max_capacity
   min_capacity       = var.backend_autoscaling_min_capacity
-  resource_id        = "service/${aws_ecs_cluster.backend.name}/${aws_ecs_service.backend.name}"
+  resource_id        = "service/${aws_ecs_cluster.backend.name}/${aws_ecs_service.backend[0].name}"
   scalable_dimension = "ecs:service:DesiredCount"
   service_namespace  = "ecs"
 }
 
 resource "aws_appautoscaling_policy" "backend_cpu" {
-  count = var.backend_autoscaling_enabled ? 1 : 0
+  count = local.active && var.backend_autoscaling_enabled ? 1 : 0
 
   name               = "${local.project}-${local.env}-backend-cpu"
   policy_type        = "TargetTrackingScaling"
@@ -288,7 +299,7 @@ resource "aws_appautoscaling_policy" "backend_cpu" {
 }
 
 resource "aws_appautoscaling_policy" "backend_memory" {
-  count = var.backend_autoscaling_enabled ? 1 : 0
+  count = local.active && var.backend_autoscaling_enabled ? 1 : 0
 
   name               = "${local.project}-${local.env}-backend-memory"
   policy_type        = "TargetTrackingScaling"
@@ -308,6 +319,8 @@ resource "aws_appautoscaling_policy" "backend_memory" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "backend_cpu_high" {
+  count = local.active ? 1 : 0
+
   alarm_name          = "${local.project}-${local.env}-backend-cpu-high"
   alarm_description   = "Backend ECS service CPU utilization is high"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -322,13 +335,15 @@ resource "aws_cloudwatch_metric_alarm" "backend_cpu_high" {
 
   dimensions = {
     ClusterName = aws_ecs_cluster.backend.name
-    ServiceName = aws_ecs_service.backend.name
+    ServiceName = aws_ecs_service.backend[0].name
   }
 
   tags = local.tags
 }
 
 resource "aws_cloudwatch_metric_alarm" "backend_unhealthy_targets" {
+  count = local.active ? 1 : 0
+
   alarm_name          = "${local.project}-${local.env}-backend-unhealthy-targets"
   alarm_description   = "Backend ALB target group has unhealthy targets"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -343,7 +358,7 @@ resource "aws_cloudwatch_metric_alarm" "backend_unhealthy_targets" {
   ok_actions          = [aws_sns_topic.alerts.arn]
 
   dimensions = {
-    LoadBalancer = aws_lb.backend.arn_suffix
+    LoadBalancer = aws_lb.backend[0].arn_suffix
     TargetGroup  = aws_lb_target_group.backend.arn_suffix
   }
 

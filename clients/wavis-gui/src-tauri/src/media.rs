@@ -133,6 +133,12 @@ pub enum MediaEvent {
         nack_count: u32,
         available_bandwidth_kbps: u32,
     },
+    #[cfg(target_os = "linux")]
+    VideoReceiveStats {
+        fps: f64,
+        frame_width: u32,
+        frame_height: u32,
+    },
 }
 
 #[derive(Clone, Serialize)]
@@ -213,11 +219,18 @@ impl LocalCameraCapture {
         if let Ok(mut child_guard) = self.child.lock() {
             if let Some(child) = child_guard.as_mut() {
                 let _ = child.kill();
-                let _ = child.wait();
             }
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // Do not block the Tauri IPC command while ffmpeg closes its pipe
+            // and the reader thread reaps the child. The active flag prevents
+            // the worker from unpublishing; the command does that on the
+            // Tokio media runtime after requesting this stop.
+            let _ = std::thread::Builder::new()
+                .name("wavis-camera-reaper".to_string())
+                .spawn(move || {
+                    let _ = thread.join();
+                });
         }
     }
 }
@@ -1650,14 +1663,14 @@ pub fn media_connect(
     }
 
     // Wire audio frame callback → emit audio levels to frontend. The frontend
-    // only renders the isSpeaking transition (see voiceIcon in
-    // ActiveRoom.tsx), so only emit when a participant's speaking state
-    // actually flips — this callback otherwise fires on every decoded audio
-    // frame (~50Hz per remote participant) and was flooding the webview with
-    // IPC events that each triggered a full room re-render for no visible
-    // change.
+    // applies a three-sample debounce before changing isSpeaking, so it must
+    // receive repeated samples while a participant remains above or below the
+    // threshold. Throttle the decoder's ~50Hz callbacks to ~20Hz instead of
+    // suppressing every sample after the raw speaking state first flips.
+    // voice-room.ts already avoids a UI render when the debounced state is
+    // unchanged.
     let app_levels = app.clone();
-    let last_speaking: Arc<Mutex<std::collections::HashMap<String, bool>>> =
+    let last_audio_emit: Arc<Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
     conn.on_audio_frame(Box::new(move |identity, samples| {
         // Compute RMS from samples
@@ -1669,12 +1682,19 @@ pub fn media_connect(
         };
         let is_speaking = rms > 0.02;
 
+        let now = std::time::Instant::now();
         {
-            let mut last = last_speaking.lock().unwrap();
-            if last.get(identity) == Some(&is_speaking) {
+            let mut last = last_audio_emit.lock().unwrap();
+            if last
+                .get(identity)
+                .is_some_and(|(last_speaking, last_emit)| {
+                    *last_speaking == is_speaking
+                        && now.duration_since(*last_emit) < std::time::Duration::from_millis(50)
+                })
+            {
                 return;
             }
-            last.insert(identity.to_string(), is_speaking);
+            last.insert(identity.to_string(), (is_speaking, now));
         }
 
         let entry = AudioLevelEntry {
@@ -1712,6 +1732,7 @@ pub fn media_connect(
         let app_video = app.clone();
         let latest_remote_frames = Arc::clone(&state.remote_screen_share_frames);
         let remote_seq = Arc::clone(&state.remote_screen_share_seq);
+        let remote_video_stats = Arc::new(Mutex::new((std::time::Instant::now(), 0_u64)));
         conn.on_video_frame(Box::new(move |identity, rgba_data, width, height| {
             let seq = remote_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let identity_owned = identity.to_string();
@@ -1739,6 +1760,33 @@ pub fn media_connect(
                     "screen_share_available",
                     ScreenShareAvailablePayload {
                         identity: identity_owned,
+                    },
+                );
+            }
+
+            let stats = {
+                let mut stats = match remote_video_stats.lock() {
+                    Ok(stats) => stats,
+                    Err(_) => return,
+                };
+                stats.1 = stats.1.saturating_add(1);
+                let elapsed = stats.0.elapsed();
+                if elapsed >= std::time::Duration::from_secs(1) {
+                    let fps = stats.1 as f64 / elapsed.as_secs_f64();
+                    stats.0 = std::time::Instant::now();
+                    stats.1 = 0;
+                    Some(fps)
+                } else {
+                    None
+                }
+            };
+            if let Some(fps) = stats {
+                let _ = app_video.emit(
+                    "media-event",
+                    MediaEvent::VideoReceiveStats {
+                        fps,
+                        frame_width: width,
+                        frame_height: height,
                     },
                 );
             }
@@ -2166,7 +2214,12 @@ pub fn media_camera_start(
                 let _ = child.wait();
             }
         }
-        let _ = conn_thread.unpublish_camera_video();
+        // Unexpected capture failure must remove the publication. A normal
+        // user-requested stop clears `active` and lets media_camera_stop do
+        // the unpublish on the Tokio media runtime instead of this OS thread.
+        if active_thread.load(Ordering::Relaxed) {
+            conn_thread.schedule_camera_unpublish();
+        }
     });
 
     *state
@@ -2205,12 +2258,17 @@ pub fn media_camera_stop(state: State<'_, MediaState>) -> Result<(), String> {
     };
     if let Some(capture) = capture {
         capture.stop();
-    } else if let Ok(lk_guard) = state.lk.lock() {
-        if let Some(conn) = lk_guard.as_ref() {
-            let _ = state
-                .runtime
-                .block_on(async { conn.unpublish_camera_video() });
-        }
+    }
+    let conn = state
+        .lk
+        .lock()
+        .map_err(|e| format!("lock: {e}"))?
+        .as_ref()
+        .cloned();
+    if let Some(conn) = conn {
+        let _ = state
+            .runtime
+            .block_on(async { conn.unpublish_camera_video() });
     }
     if let Ok(mut frame) = state.local_camera_frame.lock() {
         *frame = None;
@@ -2288,21 +2346,34 @@ pub fn media_set_screen_share_audio_volume(
     Ok(())
 }
 
+/// Enable or disable a participant's remote screen share audio in the native
+/// mix. Shared by attach/detach — narrow deps so it's testable without a real
+/// `MediaState` (no LiveKit connection needed for the always-exercised
+/// None-path; a `Some` connection would require a real LiveKit session).
+fn set_screen_share_audio_enabled_impl(
+    runtime: &Runtime,
+    lk: &Mutex<Option<Arc<RealLiveKitConnection>>>,
+    id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    // LiveKit SDK setters internally `tokio::task::spawn`, which panics when
+    // called from a thread without a Tokio runtime in TLS. This was the
+    // root cause of "watch another stream → app freezes → crash" on Linux.
+    let _enter = runtime.enter();
+    let lk_guard = lk.lock().map_err(|e| format!("lock: {e}"))?;
+    if let Some(conn) = lk_guard.as_ref() {
+        conn.set_screen_share_audio_enabled(id, enabled);
+    }
+    Ok(())
+}
+
 /// Allow a participant's remote screen share audio to enter the native mix.
 #[tauri::command]
 pub fn media_attach_screen_share_audio(
     id: String,
     state: State<'_, MediaState>,
 ) -> Result<(), String> {
-    // LiveKit SDK setters internally `tokio::task::spawn`, which panics when
-    // called from a thread without a Tokio runtime in TLS. This was the
-    // root cause of "watch another stream → app freezes → crash" on Linux.
-    let _enter = state.runtime.enter();
-    let lk_guard = state.lk.lock().map_err(|e| format!("lock: {e}"))?;
-    if let Some(conn) = lk_guard.as_ref() {
-        conn.set_screen_share_audio_enabled(&id, true);
-    }
-    Ok(())
+    set_screen_share_audio_enabled_impl(&state.runtime, &state.lk, &id, true)
 }
 
 /// Block a participant's remote screen share audio from the native mix.
@@ -2311,31 +2382,96 @@ pub fn media_detach_screen_share_audio(
     id: String,
     state: State<'_, MediaState>,
 ) -> Result<(), String> {
-    let _enter = state.runtime.enter();
-    let lk_guard = state.lk.lock().map_err(|e| format!("lock: {e}"))?;
-    if let Some(conn) = lk_guard.as_ref() {
-        conn.set_screen_share_audio_enabled(&id, false);
+    set_screen_share_audio_enabled_impl(&state.runtime, &state.lk, &id, false)
+}
+
+/// Clamp `level` to 0–100 and apply it to the playback buffer if one is
+/// active. Returns the clamped value actually applied (or that would have
+/// been applied, in the no-buffer case) for testability.
+fn set_master_volume_impl(playback_buffer: &Mutex<Option<AudioBuffer>>, level: u32) -> u8 {
+    let clamped = level.min(100) as u8;
+    if let Ok(pb) = playback_buffer.lock() {
+        if let Some(buf) = pb.as_ref() {
+            buf.set_volume(clamped);
+        }
     }
-    Ok(())
+    clamped
 }
 
 /// Set master volume (0–100).
 #[tauri::command]
 pub fn media_set_master_volume(level: u32, state: State<'_, MediaState>) -> Result<(), String> {
-    let clamped = level.min(100) as u8;
-    if let Ok(pb) = state.playback_buffer.lock() {
-        if let Some(buf) = pb.as_ref() {
-            buf.set_volume(clamped);
-        }
-    }
+    set_master_volume_impl(&state.playback_buffer, level);
     Ok(())
+}
+
+/// True if a live, available LiveKit connection is present.
+fn is_connected_impl(lk: &Mutex<Option<Arc<RealLiveKitConnection>>>) -> Result<bool, String> {
+    let lk_guard = lk.lock().map_err(|e| format!("lock: {e}"))?;
+    Ok(lk_guard.as_ref().is_some_and(|c| c.is_available()))
 }
 
 /// Check if native media is currently connected.
 #[tauri::command]
 pub fn media_is_connected(state: State<'_, MediaState>) -> Result<bool, String> {
-    let lk_guard = state.lk.lock().map_err(|e| format!("lock: {e}"))?;
-    Ok(lk_guard.as_ref().is_some_and(|c| c.is_available()))
+    is_connected_impl(&state.lk)
+}
+
+#[cfg(test)]
+mod media_state_command_tests {
+    use super::{
+        is_connected_impl, set_master_volume_impl, set_screen_share_audio_enabled_impl, Arc,
+        AudioBuffer, Mutex, RealLiveKitConnection,
+    };
+
+    // --- media_set_master_volume: pure clamp behavior ---
+
+    #[test]
+    fn set_master_volume_clamps_above_range() {
+        let playback: Mutex<Option<AudioBuffer>> = Mutex::new(None);
+        assert_eq!(set_master_volume_impl(&playback, 250), 100);
+    }
+
+    #[test]
+    fn set_master_volume_preserves_in_range_value() {
+        let playback: Mutex<Option<AudioBuffer>> = Mutex::new(None);
+        assert_eq!(set_master_volume_impl(&playback, 73), 73);
+    }
+
+    #[test]
+    fn set_master_volume_none_buffer_is_noop_without_panic() {
+        let playback: Mutex<Option<AudioBuffer>> = Mutex::new(None);
+        // Must not panic when there's no active playback buffer to apply to.
+        set_master_volume_impl(&playback, 50);
+    }
+
+    // --- media_attach/detach_screen_share_audio: None-path no-op ---
+    // The Some-path (a real LiveKit connection) is out of scope here — it
+    // would require a live LiveKit session, not just a constructed struct.
+
+    #[test]
+    fn attach_screen_share_audio_none_connection_is_noop_without_panic() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let lk: Mutex<Option<Arc<RealLiveKitConnection>>> = Mutex::new(None);
+        let result = set_screen_share_audio_enabled_impl(&runtime, &lk, "peer-1", true);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn detach_screen_share_audio_none_connection_is_noop_without_panic() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let lk: Mutex<Option<Arc<RealLiveKitConnection>>> = Mutex::new(None);
+        let result = set_screen_share_audio_enabled_impl(&runtime, &lk, "peer-1", false);
+        assert!(result.is_ok());
+    }
+
+    // --- media_is_connected: None-path ---
+
+    #[test]
+    fn is_connected_returns_false_when_no_connection() {
+        let lk: Mutex<Option<Arc<RealLiveKitConnection>>> = Mutex::new(None);
+        assert_eq!(is_connected_impl(&lk).unwrap(), false);
+    }
 }
 
 // ─── Screen Share IPC Commands (Linux only) ────────────────────────

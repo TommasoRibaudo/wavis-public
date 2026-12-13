@@ -31,11 +31,11 @@ output "rds_security_group_id" {
 }
 
 output "rds_endpoint" {
-  value = aws_db_instance.postgres.address
+  value = one(aws_db_instance.postgres[*].address)
 }
 
 output "rds_port" {
-  value = aws_db_instance.postgres.port
+  value = one(aws_db_instance.postgres[*].port)
 }
 
 output "ssm_prefix" {
@@ -59,19 +59,19 @@ output "backend_ecs_cluster_name" {
 }
 
 output "backend_ecs_service_name" {
-  value = aws_ecs_service.backend.name
+  value = one(aws_ecs_service.backend[*].name)
 }
 
 output "backend_task_definition_arn" {
-  value = aws_ecs_task_definition.backend.arn
+  value = one(aws_ecs_task_definition.backend[*].arn)
 }
 
 output "backend_alb_dns_name" {
-  value = aws_lb.backend.dns_name
+  value = one(aws_lb.backend[*].dns_name)
 }
 
 output "backend_alb_zone_id" {
-  value = aws_lb.backend.zone_id
+  value = one(aws_lb.backend[*].zone_id)
 }
 
 output "backend_public_hostname" {
@@ -111,7 +111,7 @@ output "alerts_topic_arn" {
 }
 
 output "ops_dashboard_name" {
-  value = aws_cloudwatch_dashboard.dev_ops.dashboard_name
+  value = one(aws_cloudwatch_dashboard.dev_ops[*].dashboard_name)
 }
 
 output "github_livekit_deploy_role_arn" {
@@ -120,4 +120,14 @@ output "github_livekit_deploy_role_arn" {
 
 output "github_backend_deploy_role_arn" {
   value = aws_iam_role.github_backend_deploy.arn
+}
+
+output "single_box_wake_url" {
+  description = "Bookmark for the group: starts the single box when it has stopped itself. Contains the wake token."
+  value       = var.single_box ? "${aws_lambda_function_url.wake[0].function_url}?t=${random_password.wake_token[0].result}" : null
+  sensitive   = true
+}
+
+output "single_box_backup_bucket" {
+  value = one(aws_s3_bucket.single_box_backups[*].bucket)
 }

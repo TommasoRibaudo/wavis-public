@@ -115,7 +115,11 @@ function emitAudioCaptureSelectionTelemetry(result: AudioShareStartResult): void
 }
 const DEBUG_NOISE_SUPPRESSION = import.meta.env.VITE_DEBUG_NOISE_SUPPRESSION === 'true';
 
-const CAMERA_CAPTURE_TIMEOUT_MS = 10_000;
+// 30s (not 10s) so a slow-but-eventual "Allow" click on the first-run OS
+// camera permission dialog doesn't spuriously fail with a `timeout` error —
+// getUserMedia only resolves after the user decides, and human reaction time
+// to an unexpected permission prompt can exceed a few seconds (issue #233).
+const CAMERA_CAPTURE_TIMEOUT_MS = 30_000;
 const CAMERA_PUBLISH_TIMEOUT_MS = 5_000;
 const REMOTE_CAMERA_READY_TIMEOUT_MS = 10_000;
 export type RemoteShareType = ShareMode | 'browser';
@@ -198,6 +202,17 @@ export const LIVEKIT_ROOM_OPTIONS = {
   // recover quickly. If screen-share quality regressions reappear after
   // this change, this is the first knob to flip back to false.
   dynacast: false,
+  // The livekit-client SDK defaults to singlePeerConnection:true, which
+  // makes every connect (and every reconnect) attempt the /rtc/v1 join path
+  // first. Our self-hosted LiveKit server (pinned to v1.9.3) doesn't serve
+  // that route, so it 404s, the SDK logs "v1 RTC path not found — Retrying",
+  // and it falls back to the legacy dual-peer-connection path it ends up
+  // using anyway — paying a guaranteed extra round trip (~seconds under
+  // real-world network conditions) on top of every reconnect (issue #117).
+  // Disabling it up front skips the doomed-to-fail attempt entirely with no
+  // behavior change, since the fallback path is the only one our server
+  // has ever actually served.
+  singlePeerConnection: false,
 } as const;
 
 export function buildCameraPublishOptions(quality: CameraQuality): TrackPublishOptions {
@@ -984,6 +999,29 @@ function getTrackSettingsSafe(track: MediaStreamTrack | undefined): Partial<Medi
   } catch {
     return {};
   }
+}
+
+/**
+ * Fits a quality preset's resolution box to the source track's actual aspect
+ * ratio instead of stamping the preset's own (16:9) box directly. Non-16:9
+ * sources (e.g. ultrawide captures) would otherwise get re-adapted by the
+ * browser's video adapter on every profile switch, causing visible
+ * aspect-ratio churn for viewers. Returns null when source dimensions are
+ * unknown — callers should skip width/height constraints in that case.
+ */
+export function fitPresetToSourceAspect(
+  preset: { width: number; height: number },
+  sourceSettings: Partial<MediaTrackSettings>,
+): { width: number; height: number } | null {
+  const srcWidth = sourceSettings.width;
+  const srcHeight = sourceSettings.height;
+  if (!srcWidth || !srcHeight) return null;
+  const scale = Math.min(preset.width / srcWidth, preset.height / srcHeight, 1);
+  const evenRound = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+  return {
+    width: evenRound(srcWidth * scale),
+    height: evenRound(srcHeight * scale),
+  };
 }
 
 function getTrackCapabilitiesSafe(track: MediaStreamTrack | undefined): Record<string, unknown> {
@@ -3655,9 +3693,10 @@ export class LiveKitModule {
       );
     } catch (err) {
       if (enabled) {
-        this.callbacks.onSystemEvent(
-          `mic permission denied: ${err instanceof Error ? err.message : String(err)} - listen-only mode`,
-        );
+        const message = isMac()
+          ? 'Microphone access denied. Enable it in System Settings > Privacy & Security > Microphone, then try again. Continuing in listen-only mode.'
+          : `mic permission denied: ${err instanceof Error ? err.message : String(err)} - listen-only mode`;
+        this.callbacks.onSystemEvent(message);
       }
     }
   }
@@ -4133,17 +4172,24 @@ export class LiveKitModule {
     const pub = this.room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
     if (!pub || !pub.track) return;
 
-    const preset = this.nativeCapturePublication
-      ? windowsNativeCapturePreset(quality)
-      : QUALITY_PRESETS[quality];
+    const isNativeCapture = this.nativeCapturePublication !== null;
+    const preset = isNativeCapture ? windowsNativeCapturePreset(quality) : QUALITY_PRESETS[quality];
     try {
       const track = pub.track.mediaStreamTrack;
       track.contentHint = preset.contentHint;
-      await track.applyConstraints({
-        width: { ideal: preset.resolution.width },
-        height: { ideal: preset.resolution.height },
-        frameRate: { max: preset.maxFramerate },
-      });
+      const constraints: MediaTrackConstraints = { frameRate: { max: preset.maxFramerate } };
+      // Native Rust capture already emits AR-preserving frames at a fixed size —
+      // stamping a 16:9 box here just makes Chromium's video adapter re-scale
+      // the encoder output on every switch. Only browser (getDisplayMedia)
+      // captures need the AR-fitted box.
+      if (!isNativeCapture) {
+        const fitted = fitPresetToSourceAspect(preset.resolution, getTrackSettingsSafe(track));
+        if (fitted) {
+          constraints.width = { ideal: fitted.width };
+          constraints.height = { ideal: fitted.height };
+        }
+      }
+      await track.applyConstraints(constraints);
       this.callbacks.onSystemEvent(`screen share quality: ${quality}`);
       // Re-report actual quality info so the UI updates
       const settings = getTrackSettingsSafe(track);
@@ -4670,10 +4716,17 @@ export class LiveKitModule {
     const preset = QUALITY_PRESETS[this.currentQuality];
     const idealFps = preset.maxFramerate;
     const constraints: MediaTrackConstraints = {
-      width: { ideal: preset.resolution.width },
-      height: { ideal: preset.resolution.height },
       frameRate: { min: 24, ideal: idealFps },
     };
+    // Native Rust capture already produces AR-preserving frames at a fixed
+    // size; only fit a width/height box for browser (getDisplayMedia) captures.
+    if (!this.nativeCapturePublication) {
+      const fitted = fitPresetToSourceAspect(preset.resolution, getTrackSettingsSafe(mediaTrack));
+      if (fitted) {
+        constraints.width = { ideal: fitted.width };
+        constraints.height = { ideal: fitted.height };
+      }
+    }
 
     const reportQualityInfo = () => {
       const settings = getTrackSettingsSafe(mediaTrack);
@@ -5655,6 +5708,13 @@ export class LiveKitModule {
     this.wasapiWorkletNode = new AudioWorkletNode(ctx, 'wasapi-audio-processor', {
       outputChannelCount: [1],
     });
+    this.wasapiWorkletNode.port.onmessage = (
+      event: MessageEvent<{ type: string; payload: unknown }>,
+    ) => {
+      if (DEBUG_WASAPI && event.data.type === 'stats') {
+        console.log(LOG, '[wasapi] worklet stats:', event.data.payload);
+      }
+    };
     if (DEBUG_WASAPI) console.log(LOG, '[wasapi] AudioWorkletNode created');
 
     // Route worklet output to a MediaStream so we can publish it as a track.

@@ -26,6 +26,30 @@ ignore = [
     # `rand` <0.9.3 unsoundness requires a custom logger that calls rand::rng/thread_rng.
     # Remaining transitive rand 0.8 users are pinned by upstream crates such as webrtc/sqlx.
     "RUSTSEC-2026-0097",
+    # `chrono` unmaintained, no successor release. Direct dep of wavis-backend and
+    # transitive via sqlx/livekit; replacing it is a separate refactor.
+    "RUSTSEC-2026-0543",
+    # `crypto-bigint` 0.5 timing variability; fixed only in the 0.7 series. Pulled in
+    # via elliptic-curve 0.13 by livekit-api's jsonwebtoken 10 and webrtc-dtls 0.10.
+    # The backend signs its own tokens with HMAC (jsonwebtoken 9). Needs upstream bumps.
+    "RUSTSEC-2026-0387",
+    # `curve25519-dalek` 4.x bug is in the AVX-512 (IFMA) backend, which its build.rs
+    # only compiles on nightly. We build on stable (rust-toolchain.toml), so the
+    # affected code is never compiled. Fixed in 5.1, which upstream has not adopted.
+    "RUSTSEC-2026-0620",
+    # zip 0.6 / zstd 0.11: build-dependency of webrtc-sys-build only, used by its
+    # build script to unpack the prebuilt libwebrtc archive it downloads over HTTPS
+    # from LiveKit's GitHub releases. Never linked into any binary, never handles
+    # user input. webrtc-sys-build >= 0.3.16 drops them but fetches a newer
+    # libwebrtc that webrtc-sys 0.3.27 fails to link against (undefined webrtc::
+    # symbols on Linux). Remove these when the livekit crates are upgraded together.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    "RUSTSEC-2026-0403",
 ]
 
 # --- Licenses -------------------------------------------------------------

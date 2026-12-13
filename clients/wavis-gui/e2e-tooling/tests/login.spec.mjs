@@ -1,127 +1,116 @@
-// Live-backend: exercises the real auth UI end to end — DeviceSetup
-// registration, logout, and Login's recovery-ID-based re-login (both the
-// "trusted device" password-only path and the manual "new device" Wavis ID
-// entry path). This is the ONLY spec that drives the real auth UI from
-// scratch; room-join/chat/participants use registerViaUi (a thinner version
-// of the same flow) purely as setup, not as something under test.
+// Live-backend: exercises the real Login and DeviceSetup UIs end to end —
+// the manual "new device" Wavis-ID entry path, the trusted-device
+// password-only path, and (closed-alpha #266/#269) full UI-driven
+// registration through the invite-gated DeviceSetup form.
+//
+// The first test uses an account created out-of-band via REST
+// (registerDevice(), which sends ALPHA_INVITE_CODE) so it can focus purely
+// on the login flows. The second test drives DeviceSetup's registration
+// form itself, invite-code field included, via registerViaUi — see
+// README.md for why REST-seeding stays the default for every *other*
+// spec's setup (this is the one place UI-driven registration is the thing
+// under test).
 //
 // Requires a reachable backend (see README's "Live-backend specs" section)
 // and a debug exe built with VITE_ALLOW_INSECURE_TLS=true /
 // VITE_AUTH_STORE_NAME set, so it never touches a real persisted session on
 // this machine (see driver.mjs's WAVIS_KEYRING_SERVICE).
-//
-// Each run registers a fresh throwaway account (timestamp-suffixed
-// username) — registration has no email/CAPTCHA step, so this is cheap and
-// deterministic, at the cost of leaving throwaway accounts in the backend's
-// database (acceptable for a disposable local docker-compose instance).
 import { test, expect } from './fixtures.mjs';
-import { SERVER_URL, waitForBackendHealth, leaveRoomIfActive } from './live-backend-helpers.mjs';
+import {
+  SERVER_URL,
+  waitForBackendHealth,
+  leaveRoomIfActive,
+  registerDevice,
+  registerViaUi,
+  loginViaUi,
+} from './live-backend-helpers.mjs';
 
 const UNAUTHENTICATED_PATHS = ['/login', '/setup', '/recover', '/pair'];
 
-async function currentPathname(page) {
-  return new URL(page.url()).pathname;
-}
-
-/** Navigates from wherever the app currently is to the /setup registration form. */
-async function getToSetup(main) {
-  let pathname = await currentPathname(main);
-
-  if (!UNAUTHENTICATED_PATHS.some((p) => pathname.startsWith(p))) {
-    // Authenticated somewhere (/, /channels, /settings, ...) — log out first.
-    await main.getByText('/settings', { exact: true }).first().click();
-    await main.getByText('/logout — sign out of this device', { exact: true }).click();
-    await expect(main).toHaveURL(/\/login/);
-    pathname = await currentPathname(main);
-  }
-
-  test.skip(
-    pathname.startsWith('/recover') || pathname.startsWith('/pair'),
-    'App landed on /recover or /pair, not /login or /setup — no scripted path from here without assuming unrelated in-progress state.',
-  );
-
-  if (pathname.startsWith('/login')) {
-    // Trusted-device mode shows only a password field; reveal the /setup
-    // link by declaring "not you" first (also required to reach /setup at
-    // all) — unless already in new-device mode, where it doesn't exist.
-    // Login.tsx renders "loading..." until its async store reads resolve, so
-    // an instant .isVisible() snapshot here would race that — use a real
-    // click with Playwright's built-in auto-wait/retry instead, and only
-    // treat a genuine absence (not-yet-rendered doesn't count) as "already
-    // in new-device mode".
-    try {
-      await main
-        .getByText('Not you / log in on a new device', { exact: true })
-        .click({ timeout: 10_000 });
-    } catch {
-      // Already in new-device mode — /setup should be directly reachable.
-    }
-    await main.getByText('/setup', { exact: true }).click();
-    await expect(main).toHaveURL(/\/setup/);
-  }
-}
-
-test('register creates an account, and recovery ID logs back in on both trusted and new-device paths', async ({
+test('recovery ID logs in on the new-device path, then password-only on the trusted-device path', async ({
   app,
 }) => {
   await waitForBackendHealth();
 
-  const main = app.page();
+  const main = await app.page();
   await leaveRoomIfActive(main);
 
-  await getToSetup(main);
+  const identity = await registerDevice();
 
-  const suffix = Date.now().toString(36);
-  const username = `e2e-login-${suffix}`;
-  const password = `e2e-password-${suffix}`;
-
-  await main.getByLabel('Username', { exact: true }).fill(username);
-  await main.getByLabel('Password', { exact: true }).fill(password);
-  await main.getByLabel('Confirm Password', { exact: true }).fill(password);
-  await main.getByText('/next', { exact: true }).click();
-
-  await main.getByLabel('Server URL', { exact: true }).fill(SERVER_URL);
-  if (SERVER_URL.startsWith('http://')) {
-    await main.getByText('--danger-insecure-tls', { exact: true }).click();
+  // Log out any persisted session first so the login flows under test start
+  // from a real logged-out state. (On /recover or /pair there is nothing to
+  // log out of — loginViaUi navigates straight to /login from anywhere.)
+  const pathname = new URL(await main.url()).pathname;
+  if (!UNAUTHENTICATED_PATHS.some((p) => pathname.startsWith(p))) {
+    await main.getByText('/settings', { exact: true }).first().click();
+    await main.getByText('/logout — sign out of this device', { exact: true }).click();
+    await expect(main).toHaveURL(/\/login/);
   }
-  await main.getByText('/register', { exact: true }).click();
 
-  const recoveryIdLocator = main.locator('code').first();
-  await expect(recoveryIdLocator).toBeVisible({ timeout: 15_000 });
-  const recoveryId = (await recoveryIdLocator.innerText()).trim();
-  expect(recoveryId.length).toBeGreaterThan(0);
-
-  await main.getByText('I have saved my Recovery ID (required)', { exact: false }).click();
-  await main.getByText('/continue', { exact: true }).click();
-
-  // Authenticated: AuthGate's /settings link should now be reachable.
-  await expect(main).not.toHaveURL(/\/setup/);
+  // Manual "new device" path: Wavis ID + password + server URL.
+  await loginViaUi(main, {
+    recoveryId: identity.recovery_id,
+    password: identity.phrase,
+    serverUrl: SERVER_URL,
+  });
+  await expect(main).not.toHaveURL(/\/login/);
   await expect(main.getByText('/settings', { exact: true }).first()).toBeVisible();
 
-  // Log out -> lands on /login in trusted mode (recovery ID preserved by logout()).
+  // Log out -> lands on /login in trusted mode (recovery ID preserved by
+  // logout()), which shows only a password field.
   await main.getByText('/settings', { exact: true }).first().click();
   await main.getByText('/logout — sign out of this device', { exact: true }).click();
   await expect(main).toHaveURL(/\/login/);
   await expect(main.getByLabel('Wavis ID', { exact: true })).toHaveCount(0);
 
-  // Password-only trusted-device login with the just-created account.
-  await main.getByLabel('Password', { exact: true }).fill(password);
+  // Password-only trusted-device login with the same account.
+  await main.getByLabel('Password', { exact: true }).fill(identity.phrase);
   await main.getByText('/login', { exact: true }).click();
   await expect(main).not.toHaveURL(/\/login/);
   await expect(main.getByText('/settings', { exact: true }).first()).toBeVisible();
+});
 
-  // Log out again, then exercise the manual "new device" Wavis-ID entry path.
+test('a closed-alpha account registered through the real DeviceSetup UI can log back in', async ({
+  app,
+}) => {
+  await waitForBackendHealth();
+
+  const inviteCode = process.env.ALPHA_INVITE_CODE;
+  if (!inviteCode) throw new Error('ALPHA_INVITE_CODE must be set for this spec');
+
+  const main = await app.page();
+  await leaveRoomIfActive(main);
+  // /setup is a top-level route reachable via direct navigation regardless
+  // of auth state (DeviceSetup sits outside AuthGate — see routes.ts), the
+  // same property loginViaUi relies on for /login. No prior-session
+  // logout dance needed.
+  await main.goto(new URL('/setup', await main.url()).href);
+
+  const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const password = `e2e-register-ui-${suffix}`;
+  const { recoveryId } = await registerViaUi(main, {
+    username: `E2E-Register-${suffix}`,
+    password,
+    inviteCode,
+    serverUrl: SERVER_URL,
+  });
+  expect(recoveryId).toMatch(/^wvs-/);
+
+  // DeviceSetup's step 4 is the (unrelated, #67) "launch on startup"
+  // onboarding prompt every fresh registration lands on — skip it to reach
+  // the authenticated app and prove the session it produced is real.
+  await main.getByText('/skip', { exact: true }).click();
+  await expect(main).not.toHaveURL(/\/setup/);
+  await expect(main.getByText('/settings', { exact: true }).first()).toBeVisible();
+
+  // Log out and log back in with the recovery ID + password DeviceSetup
+  // just produced — confirms the invite-gated registration created a real,
+  // durable account, not just a UI-only success state.
   await main.getByText('/settings', { exact: true }).first().click();
   await main.getByText('/logout — sign out of this device', { exact: true }).click();
   await expect(main).toHaveURL(/\/login/);
 
-  await main.getByText('Not you / log in on a new device', { exact: true }).click();
-  await expect(main.getByLabel('Wavis ID', { exact: true })).toBeVisible();
-
-  await main.getByLabel('Wavis ID', { exact: true }).fill(recoveryId);
-  await main.getByLabel('Password', { exact: true }).fill(password);
-  await main.getByText('/login', { exact: true }).click();
-
+  await loginViaUi(main, { recoveryId, password, serverUrl: SERVER_URL });
   await expect(main).not.toHaveURL(/\/login/);
   await expect(main.getByText('/settings', { exact: true }).first()).toBeVisible();
 });

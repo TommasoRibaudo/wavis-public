@@ -3,6 +3,18 @@ name: Deploy Dev ECS
 on:
   push:
     branches: [dev]
+    # Only deploy when something the backend image / deploy scripts / smoke
+    # tests actually use has changed — docs or GUI-only pushes skip the whole
+    # docker build + ECS cycle. workflow_dispatch always deploys.
+    paths:
+      - 'wavis-backend/**'
+      - 'shared/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'deploy/**'
+      - 'docker-compose.yml'
+      - 'tools/smoke/**'
+      - '.github/workflows/deploy-dev-ec2.yml'
   workflow_dispatch:
 
 concurrency:
@@ -21,38 +33,53 @@ env:
   ECS_SERVICE: wavis-dev-backend
   CONTAINER_NAME: wavis-backend
   HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+  # 'single_box' = backend runs on the LiveKit instance (dev-ecs single_box.tf):
+  # ECS steps are skipped and the box is updated over SSM instead.
+  SINGLE_BOX: ${{ vars.WAVIS_DEV_TOPOLOGY == 'single_box' }}
+  BOX_INSTANCE_ID: ${{ vars.LIVEKIT_INSTANCE_ID }}
+  BOX_IMAGE_TAG_PARAM: /wavis/dev-single-box/BACKEND_IMAGE_TAG
 
 jobs:
   # ── Stage 1: Pre-deploy CI gate ─────────────────────────────────────────
-  # Uncomment when runner minutes allow. While commented, rely on
-  # workspace-ci.yml running in parallel (enforce via branch protection).
-  #
-  # ci-gate:
-  #   name: CI gate (pre-deploy tests)
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - uses: actions/checkout@v5
-  #     - name: Remove Tauri GUI crate from workspace
-  #       run: sed -i '/"clients\/wavis-gui\/src-tauri"/d' Cargo.toml
-  #     - name: Install system dependencies
-  #       run: |
-  #         sudo apt-get update -qq
-  #         sudo apt-get install -y --no-install-recommends \
-  #           build-essential pkg-config libglib2.0-dev libasound2-dev libva-dev
-  #     - uses: dtolnay/rust-toolchain@stable
-  #     - uses: Swatinem/rust-cache@v2
-  #       with:
-  #         shared-key: rust-${{ runner.os }}
-  #         save-if: 'false'
-  #     - name: Run tests
-  #       run: cargo test -p wavis-backend -p shared -p wavis-client-shared
+  # Nothing else tests a push to dev (workspace-ci push triggers don't cover
+  # dev), so this is the ONLY thing standing between a bad merge and a live
+  # deploy. Restores the workspace-ci cache, so it's a warm build.
+  ci-gate:
+    name: CI gate (pre-deploy tests)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+      - name: Remove Tauri GUI crate from workspace
+        run: sed -i '/"clients\/wavis-gui\/src-tauri"/d' Cargo.toml
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libglib2.0-dev libasound2-dev libva-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-${{ runner.os }}
+          save-if: 'false'
+      - name: Run tests
+        run: cargo test -p wavis-backend -p shared -p wavis-client-shared
 
   # ── Stage 2: Deploy ──────────────────────────────────────────────────────
   deploy:
-    # needs: [ci-gate]   # uncomment when ci-gate is re-enabled
+    needs: [ci-gate]
     runs-on: ubuntu-latest
     outputs:
       previous_taskdef: ${{ steps.capture_taskdef.outputs.arn }}
+      # 'true' once update-service has run — rollback is only meaningful
+      # after the service was actually repointed at the new task definition.
+      service_updated: ${{ steps.update_service.outputs.updated }}
+      # Single box: image tag (= commit SHA) live before this deploy, and
+      # whether the box was running (a stopped box picks up the tag at boot).
+      previous_box_tag: ${{ steps.box_tag.outputs.previous }}
+      box_running: ${{ steps.box_state.outputs.running }}
 
     steps:
       - name: Checkout
@@ -91,6 +118,7 @@ jobs:
 
       - name: Capture current task definition ARN
         id: capture_taskdef
+        if: env.SINGLE_BOX != 'true'
         run: |
           ARN=$(aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
@@ -112,7 +140,41 @@ jobs:
           docker push "$ECR_REPOSITORY:$IMAGE_SHA_TAG"
           echo "image=$ECR_REPOSITORY:$IMAGE_SHA_TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Publish image tag for the single box
+        id: box_tag
+        if: env.SINGLE_BOX == 'true'
+        run: |
+          set -euo pipefail
+          PREVIOUS=$(aws ssm get-parameter --name "$BOX_IMAGE_TAG_PARAM" --query Parameter.Value --output text)
+          # Only offer a rollback target whose image is still in ECR (the
+          # lifecycle policy keeps 5; the param's initial value never had one).
+          if [ "$PREVIOUS" != "$GITHUB_SHA" ] && aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$PREVIOUS" > /dev/null 2>&1; then
+            echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No previous single-box image in ECR ($PREVIOUS); rollback disabled for this run."
+          fi
+          aws ssm put-parameter --name "$BOX_IMAGE_TAG_PARAM" --value "$GITHUB_SHA" --overwrite > /dev/null
+
+      - name: Check whether the single box is running
+        id: box_state
+        if: env.SINGLE_BOX == 'true'
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$BOX_INSTANCE_ID"
+          STATE=$(aws ec2 describe-instances --instance-ids "$BOX_INSTANCE_ID" --query 'Reservations[0].Instances[0].State.Name' --output text)
+          echo "running=$([ "$STATE" = running ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          [ "$STATE" = running ] || echo "Box is $STATE; it will start on $GITHUB_SHA at its next boot."
+
+      - name: Deploy to the single box
+        if: env.SINGLE_BOX == 'true' && steps.box_state.outputs.running == 'true'
+        run: bash deploy/ci-run-on-box.sh "$BOX_INSTANCE_ID" "$GITHUB_SHA"
+
+      - name: Single box health check
+        if: env.SINGLE_BOX == 'true' && steps.box_state.outputs.running == 'true'
+        run: curl --fail --silent --show-error --max-time 15 "$HEALTHCHECK_URL"
+
       - name: Render ECS task definition
+        if: env.SINGLE_BOX != 'true'
         env:
           IMAGE_URI: ${{ steps.image.outputs.image }}
         run: |
@@ -139,6 +201,7 @@ jobs:
 
       - name: Register ECS task definition
         id: register
+        if: env.SINGLE_BOX != 'true'
         run: |
           set -euo pipefail
           TASKDEF_ARN=$(
@@ -150,6 +213,8 @@ jobs:
           echo "taskdef_arn=$TASKDEF_ARN" >> "$GITHUB_OUTPUT"
 
       - name: Update ECS service
+        id: update_service
+        if: env.SINGLE_BOX != 'true'
         run: |
           set -euo pipefail
           aws ecs update-service \
@@ -158,8 +223,10 @@ jobs:
             --task-definition "${{ steps.register.outputs.taskdef_arn }}" \
             --query 'service.serviceArn' \
             --output text > /dev/null
+          echo "updated=true" >> "$GITHUB_OUTPUT"
 
       - name: Wait for ECS stability
+        if: env.SINGLE_BOX != 'true'
         run: |
           set -euo pipefail
           aws ecs wait services-stable \
@@ -167,6 +234,7 @@ jobs:
             --services "$ECS_SERVICE"
 
       - name: Health check
+        if: env.SINGLE_BOX != 'true'
         run: |
           set -euo pipefail
           curl --fail --silent --show-error --max-time 15 "$HEALTHCHECK_URL"
@@ -185,7 +253,9 @@ jobs:
   deploy-livekit:
     name: Deploy LiveKit (SSM)
     runs-on: ubuntu-latest
-    if: ${{ vars.LIVEKIT_INSTANCE_ID != '' && vars.LIVEKIT_DEPLOY_ROLE_ARN != '' }}
+    needs: [ci-gate]
+    # Single box: LiveKit is (re)started by the backend deploy job instead.
+    if: ${{ vars.LIVEKIT_INSTANCE_ID != '' && vars.LIVEKIT_DEPLOY_ROLE_ARN != '' && vars.WAVIS_DEV_TOPOLOGY != 'single_box' }}
 
     steps:
       - name: Mask LiveKit deploy values
@@ -289,7 +359,8 @@ jobs:
     needs: [deploy, deploy-livekit]
     # Run smoke even when deploy-livekit is skipped (no instance configured)
     # but not when it failed.
-    if: ${{ always() && needs.deploy.result == 'success' && (needs.deploy-livekit.result == 'success' || needs.deploy-livekit.result == 'skipped') }}
+    # A stopped single box was not deployed to, so there is nothing to smoke.
+    if: ${{ always() && needs.deploy.result == 'success' && (needs.deploy-livekit.result == 'success' || needs.deploy-livekit.result == 'skipped') && (vars.WAVIS_DEV_TOPOLOGY != 'single_box' || needs.deploy.outputs.box_running == 'true') }}
     runs-on: ubuntu-latest
 
     steps:
@@ -312,12 +383,13 @@ jobs:
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL }}
           WS_URL: ${{ vars.WS_URL }}
+          ALPHA_INVITE_CODE: ${{ secrets.ALPHA_INVITE_CODE }}
         run: |
           set -euo pipefail
           missing=0
-          for name in BACKEND_URL WS_URL; do
+          for name in BACKEND_URL WS_URL ALPHA_INVITE_CODE; do
             if [ -z "${!name-}" ]; then
-              echo "::error::$name repository variable is required for deploy-dev-ec2.yml smoke tests"
+              echo "::error::$name repository variable/secret is required for deploy-dev-ec2.yml smoke tests"
               missing=1
             fi
           done
@@ -331,17 +403,29 @@ jobs:
           BACKEND_URL: ${{ vars.BACKEND_URL }}
           WS_URL: ${{ vars.WS_URL }}
           LIVEKIT_HEALTH_URL: ${{ vars.LIVEKIT_HEALTH_URL }}
+          ALPHA_INVITE_CODE: ${{ secrets.ALPHA_INVITE_CODE }}
           SMOKE_TIMEOUT_SECS: "10"
         run: python tools/smoke/smoke.py
 
-  # ── Stage 4: Rollback (conditional on smoke failure) ────────────────────
+  # ── Stage 4: Rollback ────────────────────────────────────────────────────
   # Reverts the ECS service to the task definition revision that was live
   # before this deploy. ECS task definition revisions are immutable — the
   # previous revision is always available without any git operations.
+  #
+  # Fires when smoke failed, OR when the deploy job itself failed AFTER
+  # repointing the service (health check / stability wait) — previously that
+  # path left the broken task definition live with no rollback because smoke
+  # never ran.
   rollback:
     name: Rollback ECS to previous task definition
     needs: [deploy, smoke]
-    if: failure() && needs.smoke.result == 'failure'
+    if: >-
+      always() &&
+      needs.deploy.outputs.previous_taskdef != '' &&
+      (
+        needs.smoke.result == 'failure' ||
+        (needs.deploy.result == 'failure' && needs.deploy.outputs.service_updated == 'true')
+      )
     runs-on: ubuntu-latest
 
     steps:
@@ -383,3 +467,40 @@ jobs:
             --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE"
           echo "Rollback complete."
+
+  # ── Stage 4b: Rollback (single box) ──────────────────────────────────────
+  # Image tags are commit SHAs, so the previous tag is also the commit whose
+  # compose file and scripts match it: put it back and re-run the box deploy.
+  rollback-single-box:
+    name: Rollback single box to previous image
+    needs: [deploy, smoke]
+    if: >-
+      always() &&
+      vars.WAVIS_DEV_TOPOLOGY == 'single_box' &&
+      needs.deploy.outputs.box_running == 'true' &&
+      needs.deploy.outputs.previous_box_tag != '' &&
+      (needs.smoke.result == 'failure' || needs.deploy.result == 'failure')
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Roll back
+        env:
+          PREVIOUS_TAG: ${{ needs.deploy.outputs.previous_box_tag }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$BOX_INSTANCE_ID"
+          aws ssm put-parameter --name "$BOX_IMAGE_TAG_PARAM" --value "$PREVIOUS_TAG" --overwrite > /dev/null
+          # Roll back the image only. The box keeps this run's deploy scripts:
+          # an older commit may predate them (exit 127 on a missing script),
+          # which would leave the box unable to start on its next boot.
+          bash deploy/ci-run-on-box.sh "$BOX_INSTANCE_ID" "$GITHUB_SHA"
+          echo "Rolled back to image $PREVIOUS_TAG."

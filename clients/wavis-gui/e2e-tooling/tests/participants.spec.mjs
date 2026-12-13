@@ -14,13 +14,14 @@ import {
   SERVER_URL,
   waitForBackendHealth,
   seedChannelWithInvite,
-  registerViaUi,
+  registerAndLoginViaUi,
   joinChannelViaUi,
   enterChannelRoom,
   leaveRoomIfActive,
   joinDefaultSubRoomViaUi,
   joinDefaultSubRoomAsPeer,
   visibleText,
+  participantRow,
   spawnPeer,
   joinVoiceAsPeer,
 } from './live-backend-helpers.mjs';
@@ -34,33 +35,28 @@ test('the participant count and row update when a second participant joins and l
   const channelName = `e2e-participants-${suffix}`;
   const { owner, channel, invite } = await seedChannelWithInvite(channelName);
 
-  const main = app.page();
+  const main = await app.page();
   await leaveRoomIfActive(main);
-  const pathname = new URL(main.url()).pathname;
+  const pathname = new URL(await main.url()).pathname;
 
   if (pathname.startsWith('/login') || pathname.startsWith('/setup')) {
-    await registerViaUi(main, {
-      username: `e2e-participants-gui-${suffix}`,
-      password: `e2e-password-${suffix}`,
-      serverUrl: SERVER_URL,
-    });
+    await registerAndLoginViaUi(main, { serverUrl: SERVER_URL });
   }
 
   await joinChannelViaUi(main, invite.code);
   await enterChannelRoom(main, channelName);
   await joinDefaultSubRoomViaUi(main);
 
-  const peer = spawnPeer();
+  const peer = await spawnPeer({ accessToken: owner.access_token });
   try {
     await joinVoiceAsPeer(peer, {
-      accessToken: owner.access_token,
       channelId: channel.channel_id,
       displayName: 'PeerBot',
     });
     await joinDefaultSubRoomAsPeer(peer);
 
     await expect(visibleText(main, /ROOM \d+\s*\(2\)/)).toBeVisible({ timeout: 10_000 });
-    await expect(visibleText(main, 'PeerBot')).toBeVisible();
+    await expect(participantRow(main, 'PeerBot')).toBeVisible();
 
     // The backend closes the leaving peer's own socket immediately after
     // processing Leave (ws_dispatch.rs), so the leaver never observes its
@@ -69,7 +65,7 @@ test('the participant count and row update when a second participant joins and l
     peer.send({ type: 'leave' });
 
     await expect(visibleText(main, /ROOM \d+\s*\(1\)/)).toBeVisible({ timeout: 10_000 });
-    await expect(visibleText(main, 'PeerBot')).toHaveCount(0);
+    await expect(participantRow(main, 'PeerBot')).toHaveCount(0);
   } finally {
     await peer.close();
   }

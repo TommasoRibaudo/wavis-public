@@ -337,6 +337,14 @@ async fn main() -> io::Result<()> {
     };
 
     let invite_store = Arc::new(InviteStore::new(InviteStoreConfig::default()));
+    #[cfg(feature = "test-no-rate-limits")]
+    tracing::warn!(
+        "test-no-rate-limits feature is compiled in — ALL abuse rate limits are disabled. \
+         This build must never serve production traffic."
+    );
+    #[cfg(feature = "test-no-rate-limits")]
+    let join_rate_limiter = Arc::new(JoinRateLimiter::new(JoinRateLimiterConfig::unlimited()));
+    #[cfg(not(feature = "test-no-rate-limits"))]
     let join_rate_limiter = Arc::new(JoinRateLimiter::new(JoinRateLimiterConfig::default()));
     let ip_config = IpConfig::from_env();
 
@@ -450,9 +458,16 @@ async fn main() -> io::Result<()> {
     let pairing_code_pepper = Arc::new(pairing_code_pepper.into_bytes());
 
     // --- Recovery rate limiter ---
-    let recovery_rate_limiter = Arc::new(RecoveryRateLimiter::new(
-        RecoveryRateLimiterConfig::default(),
-    ));
+    // Per-IP ceiling is env-overridable for local e2e runs (every Login-UI
+    // authentication is a /auth/recover call), same pattern as
+    // AUTH_REGISTER_RATE_LIMIT above. Default and all other knobs unchanged.
+    let recovery_rate_limiter = Arc::new(RecoveryRateLimiter::new(RecoveryRateLimiterConfig {
+        per_ip_max: env::var("AUTH_RECOVER_RATE_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(RecoveryRateLimiterConfig::default().per_ip_max),
+        ..RecoveryRateLimiterConfig::default()
+    }));
 
     // --- Background cleanup retention config ---
     let pairing_retention_hours: u64 = env::var("PAIRING_RETENTION_HOURS")
@@ -602,6 +617,7 @@ async fn main() -> io::Result<()> {
             post(auth::routes::revoke_device),
         )
         .route("/auth/phrase/rotate", post(auth::routes::rotate_phrase))
+        .route("/auth/ws-ticket", post(auth::routes::issue_ws_ticket))
         // Channel routes — static /channels/* routes MUST come before /channels/{channel_id}
         .route(
             "/channels",
@@ -1084,6 +1100,11 @@ pub fn spawn_auth_token_sweep(app_state: AppState) {
                 .prune_stale(std::time::Instant::now());
             if pruned > 0 {
                 tracing::debug!(pruned, "pruned stale auth rate limiter entries");
+            }
+            // Prune expired/consumed ws-tickets (in-memory, unbounded otherwise).
+            let ws_tickets_pruned = app_state.ws_ticket_store.prune_expired();
+            if ws_tickets_pruned > 0 {
+                tracing::debug!(ws_tickets_pruned, "pruned expired/consumed ws-tickets");
             }
         }
     });
