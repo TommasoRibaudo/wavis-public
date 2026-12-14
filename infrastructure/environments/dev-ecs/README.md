@@ -29,13 +29,13 @@ beyond it Lightsail bills about $0.09/GB.
 ```bash
 cd infrastructure/environments/dev-ecs
 cp terraform.tfvars.example terraform.tfvars   # then fill it in
-terraform init -backend-config=bucket=wavis-terraform-state-1
+terraform init -backend-config=bucket=<state-bucket>
 terraform plan
 ```
 
-`box_origin_hostname` must have a DNS-only A record pointing at the
-`box_static_ip` output. Today that is `wavis-origin.coastalcode.dev`, on
-Netlify DNS.
+The state bucket name and `box_origin_hostname` are kept out of the repo: get
+them from the owner. `box_origin_hostname` must have a DNS-only A record
+pointing at the `box_static_ip` output.
 
 ## How the box works
 
@@ -44,9 +44,9 @@ Netlify DNS.
   the `wavis-dev-lightsail-box` role's credentials in `/root/.aws/credentials`.
   Use SSM Session Manager or Run Command. SSH is open only to Lightsail's
   browser console (`lightsail-connect`).
-- **Firewall**: TCP 3000–7880 (backend and LiveKit signaling) accepts only
-  CloudFront's origin-facing ranges. The media ports (7881, 3478, 30000–40000/udp,
-  51000–51100/udp) are open, as LiveKit requires. Postgres and Redis listen on
+- **Firewall**: TCP 3000 (backend) and 3001 (LiveKit signaling) accept only
+  CloudFront's origin-facing ranges. The media ports (7881/tcp, 3478/udp,
+  30000–40000/udp, 51000–51100/udp) are open, as LiveKit requires. Postgres and Redis listen on
   loopback only.
 - **Boot**: user_data installs Docker and a pinned, checksummed Compose, clones
   `dev` and runs `deploy/single-box-bootstrap.sh`. Its systemd unit runs

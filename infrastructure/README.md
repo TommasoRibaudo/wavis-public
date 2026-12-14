@@ -25,9 +25,11 @@ This creates the S3 bucket and DynamoDB table for Terraform state. Run it once.
 
 ```bash
 cd infrastructure/environments/dev-ecs
-terraform init -backend-config=bucket=wavis-terraform-state-1
+terraform init -backend-config=bucket=<state-bucket>
 terraform plan
 ```
+
+The state bucket name is not kept in the repo; get it from the owner.
 
 ## Notes
 

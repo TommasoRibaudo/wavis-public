@@ -64,7 +64,7 @@ aws ecr get-login-password | docker login --username AWS --password-stdin "${ECR
 
 # 5. Health check (backend waits for Postgres, so allow a cold start).
 for _ in $(seq 1 60); do
-  if curl -fsS --max-time 3 http://127.0.0.1:3000/health >/dev/null && curl -fsS --max-time 3 http://127.0.0.1:7880/ >/dev/null; then
+  if curl -fsS --max-time 3 http://127.0.0.1:3000/health >/dev/null && curl -fsS --max-time 3 http://127.0.0.1:3001/ >/dev/null; then
     echo "Wavis is up (backend ${BACKEND_IMAGE_TAG})."
     docker image prune -f >/dev/null
     exit 0

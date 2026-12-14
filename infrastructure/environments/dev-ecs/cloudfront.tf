@@ -37,7 +37,7 @@ resource "aws_cloudfront_distribution" "backend" {
   }
 
   # Both origins are the box (lightsail_box.tf): the backend on 3000 and
-  # LiveKit signaling on 7880. The *.cloudfront.net domain is baked into
+  # LiveKit signaling on 3001. The *.cloudfront.net domain is baked into
   # shipped clients, so the distribution itself must survive any box move.
   origin {
     domain_name         = var.box_origin_hostname
@@ -75,7 +75,7 @@ resource "aws_cloudfront_distribution" "backend" {
     origin_id   = local.livekit_origin_id
 
     custom_origin_config {
-      http_port                = 7880
+      http_port                = local.livekit_signaling_port
       https_port               = 443
       origin_protocol_policy   = "http-only"
       origin_ssl_protocols     = ["TLSv1.2"]
