@@ -15,6 +15,7 @@ vi.mock('@features/auth/auth', () => ({
   isTokenExpired: vi.fn().mockResolvedValue(false),
   refreshTokens: vi.fn().mockResolvedValue({ status: 'success' }),
   fetchWsTicket: vi.fn().mockResolvedValue('test-ws-ticket'),
+  WsTicketUnauthorizedError: class WsTicketUnauthorizedError extends Error {},
 }));
 
 // ─── Mock ws-message-buffer ────────────────────────────────────────
@@ -565,6 +566,97 @@ describe('connectWithAuth()', () => {
     }
     expect(threw).toBe(true);
     expect(client.status).toBe('disconnected');
+  });
+});
+
+// ─── revoked session ──────────────────────────────────────────────
+
+describe('revoked session', () => {
+  // A revoked login (e.g. the server's refresh-token reuse detection) used to
+  // be treated like a network blip: the client kept reconnecting forever and
+  // the user saw an endless Retry instead of the sign-in screen.
+  let authExpiredEvents: number;
+  const onAuthExpired = () => {
+    authExpiredEvents++;
+  };
+
+  beforeEach(() => {
+    authExpiredEvents = 0;
+    vi.stubGlobal('window', new EventTarget());
+    window.addEventListener('wavis:auth-expired', onAuthExpired);
+  });
+
+  it('stops reconnecting and signals auth-expired when the refresh is rejected', async () => {
+    const { isTokenExpired, refreshTokens } = await import('@features/auth/auth');
+    vi.mocked(isTokenExpired).mockResolvedValue(true);
+    vi.mocked(refreshTokens).mockClear();
+    vi.mocked(refreshTokens).mockResolvedValue({ status: 'unauthorized' });
+    try {
+      const client = new SignalingClient();
+      await expect(client.connectWithAuth('ws://localhost/ws')).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(200_000);
+
+      expect(refreshTokens).toHaveBeenCalledTimes(1);
+      expect(authExpiredEvents).toBe(1);
+      expect(client.status).toBe('disconnected');
+      expect(wsConstructorCalls.length).toBe(0);
+    } finally {
+      vi.mocked(isTokenExpired).mockResolvedValue(false);
+      vi.mocked(refreshTokens).mockResolvedValue({ status: 'success' });
+    }
+  });
+
+  it('stops reconnecting when the server rejects the ticket and the refresh is rejected too', async () => {
+    const { fetchWsTicket, refreshTokens, WsTicketUnauthorizedError } =
+      await import('@features/auth/auth');
+    vi.mocked(fetchWsTicket).mockClear();
+    vi.mocked(fetchWsTicket).mockRejectedValue(new WsTicketUnauthorizedError('401'));
+    vi.mocked(refreshTokens).mockClear();
+    vi.mocked(refreshTokens).mockResolvedValue({ status: 'unauthorized' });
+    try {
+      const client = new SignalingClient();
+      await expect(client.connectWithAuth('ws://localhost/ws')).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(200_000);
+
+      expect(fetchWsTicket).toHaveBeenCalledTimes(1);
+      expect(authExpiredEvents).toBe(1);
+      expect(client.status).toBe('disconnected');
+    } finally {
+      vi.mocked(fetchWsTicket).mockResolvedValue('test-ws-ticket');
+      vi.mocked(refreshTokens).mockResolvedValue({ status: 'success' });
+    }
+  });
+
+  it('keeps reconnecting after a ticket 401 when the refresh succeeds (just an expired token)', async () => {
+    const { fetchWsTicket, refreshTokens, WsTicketUnauthorizedError } =
+      await import('@features/auth/auth');
+    vi.mocked(fetchWsTicket).mockRejectedValueOnce(new WsTicketUnauthorizedError('401'));
+    vi.mocked(refreshTokens).mockResolvedValue({ status: 'success' });
+
+    const client = new SignalingClient();
+    await expect(client.connectWithAuth('ws://localhost/ws')).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(authExpiredEvents).toBe(0);
+    expect(wsConstructorCalls.length).toBe(1);
+  });
+
+  it('keeps reconnecting on a transient refresh failure (server down)', async () => {
+    const { isTokenExpired, refreshTokens } = await import('@features/auth/auth');
+    vi.mocked(isTokenExpired).mockResolvedValue(true);
+    vi.mocked(refreshTokens).mockClear();
+    vi.mocked(refreshTokens).mockResolvedValue({ status: 'network_error', message: 'down' });
+    try {
+      const client = new SignalingClient();
+      await expect(client.connectWithAuth('ws://localhost/ws')).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(vi.mocked(refreshTokens).mock.calls.length).toBeGreaterThan(1);
+      expect(authExpiredEvents).toBe(0);
+    } finally {
+      vi.mocked(isTokenExpired).mockResolvedValue(false);
+      vi.mocked(refreshTokens).mockResolvedValue({ status: 'success' });
+    }
   });
 });
 
