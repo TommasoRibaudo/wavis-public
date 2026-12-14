@@ -158,34 +158,44 @@ fn capture_window_screenshot_impl(window: tauri::Window) -> Result<Vec<u8>, Stri
         }
 
         // Get the window DC (captures DWM-composed content).
-        let hdc_window = GetWindowDC(hwnd);
+        let hdc_window = GetWindowDC(Some(hwnd));
         if hdc_window.is_invalid() {
             return Err("GetWindowDC failed".to_string());
         }
 
-        let hdc_mem = CreateCompatibleDC(hdc_window);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_window));
         if hdc_mem.is_invalid() {
-            ReleaseDC(hwnd, hdc_window);
+            ReleaseDC(Some(hwnd), hdc_window);
             return Err("CreateCompatibleDC failed".to_string());
         }
 
         let hbm = CreateCompatibleBitmap(hdc_window, width, height);
         if hbm.is_invalid() {
             let _ = DeleteDC(hdc_mem);
-            ReleaseDC(hwnd, hdc_window);
+            ReleaseDC(Some(hwnd), hdc_window);
             return Err("CreateCompatibleBitmap failed".to_string());
         }
 
-        let old_bm = SelectObject(hdc_mem, hbm);
+        let old_bm = SelectObject(hdc_mem, hbm.into());
 
         // BitBlt the window content into the memory DC.
-        let blt_result = BitBlt(hdc_mem, 0, 0, width, height, hdc_window, 0, 0, SRCCOPY);
+        let blt_result = BitBlt(
+            hdc_mem,
+            0,
+            0,
+            width,
+            height,
+            Some(hdc_window),
+            0,
+            0,
+            SRCCOPY,
+        );
 
         if blt_result.is_err() {
             SelectObject(hdc_mem, old_bm);
-            let _ = DeleteObject(hbm);
+            let _ = DeleteObject(hbm.into());
             let _ = DeleteDC(hdc_mem);
-            ReleaseDC(hwnd, hdc_window);
+            ReleaseDC(Some(hwnd), hdc_window);
             return Err("BitBlt failed".to_string());
         }
 
@@ -218,9 +228,9 @@ fn capture_window_screenshot_impl(window: tauri::Window) -> Result<Vec<u8>, Stri
 
         // Clean up GDI resources.
         SelectObject(hdc_mem, old_bm);
-        let _ = DeleteObject(hbm);
+        let _ = DeleteObject(hbm.into());
         let _ = DeleteDC(hdc_mem);
-        ReleaseDC(hwnd, hdc_window);
+        ReleaseDC(Some(hwnd), hdc_window);
 
         if lines == 0 {
             return Err("GetDIBits failed".to_string());

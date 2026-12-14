@@ -840,7 +840,7 @@ impl WinCapture {
             let hr = D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
-                None,
+                windows::Win32::Foundation::HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&feature_levels),
                 D3D11_SDK_VERSION,
@@ -1180,7 +1180,7 @@ impl WinCapture {
                 diag.record_backend_callback();
             }
 
-            let pool = match pool {
+            let pool = match pool.as_ref() {
                 Some(p) => p,
                 None => return Ok(()),
             };
