@@ -2,6 +2,12 @@ import { useState, useEffect, useRef, useCallback, type ComponentType } from 're
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { getStoreValue, setStoreValue, STORE_KEYS } from '@features/settings/settings-store';
+import { emitFocusMainWindow } from '@shared/window-bridge';
+import {
+  canRunBugReportFlowHere,
+  onBugReportRequestedFromPopout,
+  requestBugReportInMainWindow,
+} from './bug-report-window-bridge';
 
 /* ─── Constants ─────────────────────────────────────────────────── */
 
@@ -85,30 +91,22 @@ export function getHoverLabelPositionClass(expandLeft: boolean): string {
 
 /* ═══ Component ═════════════════════════════════════════════════════ */
 
-function useBugReportLauncher({ captureScreenshot = true }: { captureScreenshot?: boolean } = {}) {
+function useBugReportLauncher({
+  captureScreenshot = true,
+  acceptPopoutRequests = false,
+}: { captureScreenshot?: boolean; acceptPopoutRequests?: boolean } = {}) {
   const [showFlow, setShowFlow] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
   const [preScreenshot, setPreScreenshot] = useState<Uint8Array | null>(null);
   const [FlowComponent, setFlowComponent] = useState<BugReportFlowComponent | null>(null);
 
-  const handleClick = useCallback(async () => {
-    if (isCapturing) return;
-
-    // If the flow is already open, dismiss it so the user can re-click to
-    // start a fresh report with a new screenshot.
-    if (showFlow) {
-      setShowFlow(false);
-      setPreScreenshot(null);
-      setFlowComponent(null);
-      return;
-    }
-
+  const openFlow = useCallback(async (withScreenshot: boolean) => {
     // Capture the screenshot NOW, before the panel renders, so the panel
     // itself doesn't appear in the screenshot. Secondary video windows can
     // have platform-specific native capture failures, so callers may opt out.
     setIsCapturing(true);
     let screenshot: Uint8Array | null = null;
-    if (captureScreenshot) {
+    if (withScreenshot) {
       try {
         const bytes = await invoke<number[]>('capture_window_screenshot');
         screenshot = new Uint8Array(bytes);
@@ -126,7 +124,43 @@ function useBugReportLauncher({ captureScreenshot = true }: { captureScreenshot?
     } finally {
       setIsCapturing(false);
     }
-  }, [captureScreenshot, isCapturing, showFlow]);
+  }, []);
+
+  const handleClick = useCallback(async () => {
+    if (isCapturing) return;
+
+    // Pop-out windows have no store/HTTP access (restricted capability), so
+    // the report is filed from the main window instead.
+    if (!canRunBugReportFlowHere()) {
+      try {
+        await requestBugReportInMainWindow();
+        await emitFocusMainWindow();
+      } catch (err) {
+        console.warn('[bug-report] failed to hand off to the main window:', err);
+      }
+      return;
+    }
+
+    // If the flow is already open, dismiss it so the user can re-click to
+    // start a fresh report with a new screenshot.
+    if (showFlow) {
+      setShowFlow(false);
+      setPreScreenshot(null);
+      setFlowComponent(null);
+      return;
+    }
+
+    await openFlow(captureScreenshot);
+  }, [captureScreenshot, isCapturing, openFlow, showFlow]);
+
+  // Main window only: open the flow when a pop-out hands a report over. The
+  // pop-out's own contents aren't capturable from here, so no screenshot.
+  useEffect(() => {
+    if (!acceptPopoutRequests) return;
+    return onBugReportRequestedFromPopout(() => {
+      if (!showFlow) void openFlow(false);
+    });
+  }, [acceptPopoutRequests, openFlow, showFlow]);
 
   const flow =
     showFlow && FlowComponent ? (
@@ -145,12 +179,18 @@ function useBugReportLauncher({ captureScreenshot = true }: { captureScreenshot?
 
 export function FixedBugReportButton({
   captureScreenshot = true,
+  acceptPopoutRequests = false,
   className = '',
 }: {
   captureScreenshot?: boolean;
+  /** Set on exactly one button in the main window: it opens pop-outs' reports. */
+  acceptPopoutRequests?: boolean;
   className?: string;
 }) {
-  const { flow, handleClick, isCapturing } = useBugReportLauncher({ captureScreenshot });
+  const { flow, handleClick, isCapturing } = useBugReportLauncher({
+    captureScreenshot,
+    acceptPopoutRequests,
+  });
 
   return (
     <>

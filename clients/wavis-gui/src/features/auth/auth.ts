@@ -141,9 +141,13 @@ function retryAfterMessage(res: Response): string {
   return `too many requests -- try again in about ${minutes} minutes`;
 }
 
+/**
+ * Log-safe stand-in for a token. Reveals only the length: refresh tokens are
+ * opaque random strings, so even a prefix hands part of the secret to anyone
+ * who can read the console or a bug-report log bundle.
+ */
 export function redactToken(token: string): string {
-  if (token.length >= 16) return token.slice(0, 16) + '...';
-  return '***';
+  return `[redacted, ${token.length} chars]`;
 }
 
 export function validateServerUrl(
@@ -229,11 +233,11 @@ export async function isDeviceRegistered(): Promise<boolean> {
 }
 
 export async function storeRefreshToken(token: string): Promise<void> {
-  await invoke('store_token', { key: 'wavis_refresh_token', value: token });
+  await invoke('store_token', { value: token });
 }
 
 export async function getRefreshToken(): Promise<string | null> {
-  return invoke<string | null>('get_token', { key: 'wavis_refresh_token' });
+  return invoke<string | null>('get_token');
 }
 
 export async function storeRecoveryId(id: string): Promise<void> {
@@ -834,7 +838,7 @@ export async function clearSessionFull(): Promise<void> {
   await store.delete('access_token');
   await store.delete('access_token_exp');
   try {
-    await invoke('delete_token', { key: 'wavis_refresh_token' });
+    await invoke('delete_token');
   } catch (err) {
     console.error(LOG_PREFIX, 'Failed to delete refresh token from keychain:', err);
   }
@@ -858,7 +862,7 @@ export async function logout(): Promise<void> {
   await store.delete('username');
   await store.delete('display_name');
   try {
-    await invoke('delete_token', { key: 'wavis_refresh_token' });
+    await invoke('delete_token');
   } catch (err) {
     console.error(LOG_PREFIX, 'Failed to delete refresh token from keychain:', err);
   }
@@ -876,7 +880,7 @@ export async function resetAuth(): Promise<void> {
   await store.delete('username');
   await store.delete('display_name');
   try {
-    await invoke('delete_token', { key: 'wavis_refresh_token' });
+    await invoke('delete_token');
   } catch (err) {
     console.error(LOG_PREFIX, 'Failed to delete refresh token from keychain:', err);
   }

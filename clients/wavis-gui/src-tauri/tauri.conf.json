@@ -22,8 +22,22 @@
       }
     ],
     "security": {
-      "csp": null,
-      "capabilities": ["default"]
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src": "'self' data: https://fonts.gstatic.com",
+        "img-src": "'self' data: blob: http://127.0.0.1:*",
+        "media-src": "'self' blob: mediastream: data:",
+        "connect-src": "'self' ipc: http://ipc.localhost https://d1d06fp0adg6ml.cloudfront.net wss://d1d06fp0adg6ml.cloudfront.net http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*",
+        "worker-src": "'self' blob:",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "frame-src": "'none'",
+        "form-action": "'none'"
+      },
+      "dangerousDisableAssetCspModification": ["style-src"],
+      "capabilities": ["default", "popout"]
     },
     "macOSPrivateApi": true
   },

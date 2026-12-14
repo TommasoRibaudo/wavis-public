@@ -40,14 +40,14 @@ vi.mock('@tauri-apps/plugin-store', () => ({
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
     if (cmd === 'get_token') {
-      return mockKeychain[(args?.key as string) ?? ''] ?? null;
+      return mockKeychain['wavis_refresh_token'] ?? null;
     }
     if (cmd === 'store_token') {
-      mockKeychain[(args?.key as string) ?? ''] = (args?.value as string) ?? '';
+      mockKeychain['wavis_refresh_token'] = (args?.value as string) ?? '';
       return;
     }
     if (cmd === 'delete_token') {
-      delete mockKeychain[(args?.key as string) ?? ''];
+      delete mockKeychain['wavis_refresh_token'];
       return;
     }
     throw new Error(`Unknown IPC command: ${cmd}`);

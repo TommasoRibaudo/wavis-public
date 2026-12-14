@@ -1,0 +1,48 @@
+# Dependabot keeps the pinned GitHub Action SHAs, the Cargo lockfiles and the
+# npm lockfiles current. PRs target pre-dev (never main directly) and are
+# grouped per ecosystem so a week of bumps lands as one reviewable PR.
+#
+# Security advisories still open their own PRs immediately regardless of the
+# schedule below.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: pre-dev
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ['*']
+
+  # Root workspace lockfile. wavis-backend is a workspace member, so its
+  # crates resolve through this lockfile too.
+  - package-ecosystem: cargo
+    directory: /
+    target-branch: pre-dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /clients/wavis-gui
+    target-branch: pre-dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      gui-npm-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /website
+    target-branch: pre-dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      website-npm-minor-patch:
+        update-types: [minor, patch]

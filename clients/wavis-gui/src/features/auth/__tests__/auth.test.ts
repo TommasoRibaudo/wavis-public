@@ -41,19 +41,15 @@ describe('parseJwtExpiry', () => {
 });
 
 describe('redactToken', () => {
-  it('redacts tokens >= 16 chars', () => {
+  it('reveals no characters of the token, only its length', () => {
     const token = 'abcdefghijklmnopqrstuvwxyz';
-    expect(redactToken(token)).toBe('abcdefghijklmnop...');
+    const redacted = redactToken(token);
+    expect(redacted).toBe('[redacted, 26 chars]');
+    expect(redacted).not.toContain('abc');
   });
 
-  it('returns *** for short tokens', () => {
-    expect(redactToken('short')).toBe('***');
-    expect(redactToken('')).toBe('***');
-  });
-
-  it('handles exactly 16 chars', () => {
-    const token = '1234567890123456';
-    expect(redactToken(token)).toBe('1234567890123456...');
+  it('handles empty tokens', () => {
+    expect(redactToken('')).toBe('[redacted, 0 chars]');
   });
 });
 
@@ -126,15 +122,15 @@ vi.mock('@tauri-apps/plugin-store', () => ({
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
     if (cmd === 'get_token') {
-      return mockKeychain[(args?.key as string) ?? ''] ?? null;
+      return mockKeychain['wavis_refresh_token'] ?? null;
     }
     if (cmd === 'store_token') {
-      mockKeychain[(args?.key as string) ?? ''] = (args?.value as string) ?? '';
+      mockKeychain['wavis_refresh_token'] = (args?.value as string) ?? '';
       return;
     }
     if (cmd === 'delete_token') {
-      deleteTokenCalls.push({ key: (args?.key as string) ?? '' });
-      delete mockKeychain[(args?.key as string) ?? ''];
+      deleteTokenCalls.push({ key: 'wavis_refresh_token' });
+      delete mockKeychain['wavis_refresh_token'];
       return;
     }
     throw new Error(`Unknown IPC command: ${cmd}`);

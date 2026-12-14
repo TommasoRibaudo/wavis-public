@@ -8,7 +8,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-import { apiFetch, apiPublicFetch } from '@shared/api';
+import { ApiError, apiFetch } from '@shared/api';
 import { getAccessToken, getServerUrl } from '@features/auth/auth';
 import { redactAll, redactText } from '@shared/redaction';
 import { consoleLogBuffer } from '@shared/ring-buffer';
@@ -148,31 +148,55 @@ export function isScreenshotTooLarge(screenshot: Uint8Array): boolean {
   return screenshot.byteLength > MAX_SCREENSHOT_BYTES;
 }
 
+/** Shown when a bug report is attempted without a usable session. */
+export const SIGN_IN_TO_REPORT_MESSAGE = 'Sign in to report a bug.';
+
 /**
- * Submit a bug report to POST /bug-report.
- * Uses apiFetch() for authenticated users, apiPublicFetch() for anonymous.
+ * The backend requires an authenticated session on every /bug-report* route,
+ * so anonymous submissions and expired sessions surface as this error and
+ * the flow shows a "sign in to report" message instead of a raw 401.
  */
+export class BugReportSignInRequiredError extends Error {
+  constructor() {
+    super(SIGN_IN_TO_REPORT_MESSAGE);
+    this.name = 'BugReportSignInRequiredError';
+  }
+}
+
+export function isBugReportSignInRequired(err: unknown): boolean {
+  if (err instanceof BugReportSignInRequiredError) return true;
+  return err instanceof ApiError && err.kind === 'Unauthorized';
+}
+
+/** True if this device has a session that /bug-report* will accept. */
+export async function canSubmitBugReport(): Promise<boolean> {
+  return (await getAccessToken()) !== null;
+}
+
+/**
+ * Authenticated call to a /bug-report* route. Throws
+ * BugReportSignInRequiredError when there is no session or the backend
+ * rejects it (apiFetch has already tried a token refresh by then).
+ */
+export async function bugReportFetch<T>(path: string, body: string): Promise<T> {
+  if (!(await canSubmitBugReport())) throw new BugReportSignInRequiredError();
+  try {
+    return await apiFetch<T>(path, { method: 'POST', body });
+  } catch (err) {
+    if (isBugReportSignInRequired(err)) throw new BugReportSignInRequiredError();
+    throw err;
+  }
+}
+
+/** Submit a bug report to POST /bug-report (signed-in users only). */
 export async function submitBugReport(payload: BugReportPayload): Promise<BugReportResponse> {
   const serverUrl = await getServerUrl();
   if (!serverUrl) {
     throw new Error('Server not configured — please complete setup first');
   }
 
-  const token = await getAccessToken();
-  const body = JSON.stringify(payload);
-
   try {
-    if (token) {
-      return await apiFetch<BugReportResponse>('/bug-report', {
-        method: 'POST',
-        body,
-      });
-    }
-
-    return await apiPublicFetch<BugReportResponse>('/bug-report', {
-      method: 'POST',
-      body,
-    });
+    return await bugReportFetch<BugReportResponse>('/bug-report', JSON.stringify(payload));
   } catch (err) {
     if (
       err instanceof Error &&

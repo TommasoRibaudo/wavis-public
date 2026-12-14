@@ -57,7 +57,7 @@ export default function TitleBar() {
 
       {/* Window controls */}
       <div className="flex">
-        <FixedBugReportButton />
+        <FixedBugReportButton acceptPopoutRequests />
         <WindowButton label="Minimize" onClick={() => void appWindow?.minimize()}>
           <Minus size={14} />
         </WindowButton>

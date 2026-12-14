@@ -1,16 +1,36 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
 
-const { apiFetchMock, apiPublicFetchMock } = vi.hoisted(() => ({
-  apiFetchMock: vi.fn(),
-  apiPublicFetchMock: vi.fn(),
-}));
+const { apiFetchMock, apiPublicFetchMock, getAccessTokenMock, MockApiError } = vi.hoisted(() => {
+  class MockApiError extends Error {
+    constructor(
+      public readonly status: number,
+      message: string,
+      public readonly kind: string,
+    ) {
+      super(message);
+    }
+  }
+  return {
+    apiFetchMock: vi.fn(),
+    apiPublicFetchMock: vi.fn(),
+    getAccessTokenMock: vi.fn(),
+    MockApiError,
+  };
+});
 
 vi.mock('@shared/api', () => ({
+  ApiError: MockApiError,
   apiFetch: apiFetchMock,
   apiPublicFetch: apiPublicFetchMock,
 }));
 
+vi.mock('@features/auth/auth', () => ({
+  getAccessToken: getAccessTokenMock,
+  getServerUrl: vi.fn(async () => 'https://wavis.example.com'),
+}));
+
+import { BugReportSignInRequiredError } from '../bug-report';
 import type { CapturedContext, AppStateSnapshot } from '../bug-report';
 import type { QaPair } from '../llm-client';
 import { analyzeBugReport, buildOfflineIssueBody, generateIssueBody } from '../llm-client';
@@ -74,6 +94,8 @@ describe('llm-client', () => {
   beforeEach(() => {
     apiFetchMock.mockReset();
     apiPublicFetchMock.mockReset();
+    getAccessTokenMock.mockReset();
+    getAccessTokenMock.mockResolvedValue('access-token');
   });
 
   it('buildOfflineIssueBody produces valid markdown with all sections', () => {
@@ -151,43 +173,33 @@ describe('llm-client', () => {
     });
   });
 
-  it('analyzeBugReport falls back to the public endpoint when the authenticated call fails', async () => {
-    const context = makeMockContext();
-    const previousAnswers = [{ question: 'What did you click?', answer: 'Join' }];
-    apiFetchMock.mockRejectedValue(new Error('unauthorized'));
-    apiPublicFetchMock.mockResolvedValue({
-      category: 'ui',
-      questions: [{ text: 'Did the dialog close?', options: ['Yes', 'No', 'Partially'] }],
-      needs_follow_up: false,
-    });
+  it('analyzeBugReport asks the user to sign in when there is no session', async () => {
+    getAccessTokenMock.mockResolvedValue(null);
 
-    const result = await analyzeBugReport('The dialog froze', context, previousAnswers);
-
-    expect(apiPublicFetchMock).toHaveBeenCalledWith('/bug-report/analyze', {
-      method: 'POST',
-      body: JSON.stringify({
-        description: 'The dialog froze',
-        context: {
-          js_console_logs: context.jsConsoleLogs,
-          rust_logs: context.rustLogs,
-          ws_messages: context.wsMessages,
-          app_state: {
-            route: context.appState.route,
-            ws_status: context.appState.wsStatus,
-            voice_room_state: context.appState.voiceRoomState,
-            platform: context.appState.platform,
-          },
-        },
-        previous_answers: previousAnswers,
-      }),
-    });
-    expect(result).toEqual({
-      category: 'ui',
-      questions: [{ text: 'Did the dialog close?', options: ['Yes', 'No', 'Partially'] }],
-      needsFollowUp: false,
-    });
+    await expect(analyzeBugReport('The dialog froze', makeMockContext())).rejects.toBeInstanceOf(
+      BugReportSignInRequiredError,
+    );
+    expect(apiFetchMock).not.toHaveBeenCalled();
+    expect(apiPublicFetchMock).not.toHaveBeenCalled();
   });
 
+  it('analyzeBugReport maps a 401 to a sign-in prompt instead of an anonymous retry', async () => {
+    apiFetchMock.mockRejectedValue(new MockApiError(401, 'Session expired', 'Unauthorized'));
+
+    await expect(analyzeBugReport('The dialog froze', makeMockContext())).rejects.toBeInstanceOf(
+      BugReportSignInRequiredError,
+    );
+    expect(apiPublicFetchMock).not.toHaveBeenCalled();
+  });
+
+  it('analyzeBugReport passes non-auth failures through (offline-mode fallback)', async () => {
+    apiFetchMock.mockRejectedValue(new MockApiError(503, 'LLM unavailable', 'Unknown'));
+
+    await expect(analyzeBugReport('The dialog froze', makeMockContext())).rejects.toThrow(
+      'LLM unavailable',
+    );
+    expect(apiPublicFetchMock).not.toHaveBeenCalled();
+  });
   it('generateIssueBody uses the backend generate-body endpoint', async () => {
     const context = makeMockContext();
     const qaRounds: QaPair[][] = [[{ question: 'What happened?', answer: 'It crashed' }]];

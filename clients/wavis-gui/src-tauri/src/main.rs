@@ -25,6 +25,8 @@ mod audio_capture;
 mod external_share_helper;
 #[cfg(target_os = "linux")]
 mod linux_mic;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod local_http_guard;
 #[cfg(target_os = "windows")]
 mod repaint;
 #[cfg(target_os = "windows")]
@@ -1006,17 +1008,18 @@ where
     }
 }
 
+/// The only keychain entry the frontend may touch. The key used to be a
+/// caller-supplied argument, which let any script running in any webview
+/// (including a pop-out window) read or overwrite arbitrary entries under the
+/// Wavis keychain service. The commands below take no key at all.
+const REFRESH_TOKEN_KEY: &str = "wavis_refresh_token";
+
 #[tauri::command]
-async fn store_token(
-    key: String,
-    value: String,
-    cache: tauri::State<'_, KeyringCache>,
-) -> Result<(), String> {
-    let key_for_keyring = key.clone();
+async fn store_token(value: String, cache: tauri::State<'_, KeyringCache>) -> Result<(), String> {
     let value_for_keyring = value.clone();
     let service = keyring_service();
     run_keyring_blocking(move || {
-        let entry = keyring::Entry::new(&service, &key_for_keyring).map_err(|e| e.to_string())?;
+        let entry = keyring::Entry::new(&service, REFRESH_TOKEN_KEY).map_err(|e| e.to_string())?;
         entry
             .set_password(&value_for_keyring)
             .map_err(|e| e.to_string())?;
@@ -1024,26 +1027,26 @@ async fn store_token(
     })
     .await?;
     // Keep cache in sync so the next get_token is served from memory.
-    cache.0.lock().unwrap().insert(key, value);
+    cache
+        .0
+        .lock()
+        .unwrap()
+        .insert(REFRESH_TOKEN_KEY.to_string(), value);
     Ok(())
 }
 
 #[tauri::command]
-async fn get_token(
-    key: String,
-    cache: tauri::State<'_, KeyringCache>,
-) -> Result<Option<String>, String> {
+async fn get_token(cache: tauri::State<'_, KeyringCache>) -> Result<Option<String>, String> {
     {
         let map = cache.0.lock().unwrap();
-        if let Some(cached) = map.get(&key) {
+        if let Some(cached) = map.get(REFRESH_TOKEN_KEY) {
             return Ok(Some(cached.clone()));
         }
     }
     // Cache miss — read from keychain once and populate the cache.
-    let key_for_keyring = key.clone();
     let service = keyring_service();
     let result = run_keyring_blocking(move || {
-        let entry = keyring::Entry::new(&service, &key_for_keyring).map_err(|e| e.to_string())?;
+        let entry = keyring::Entry::new(&service, REFRESH_TOKEN_KEY).map_err(|e| e.to_string())?;
         match entry.get_password() {
             Ok(val) => Ok(Some(val)),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -1052,18 +1055,21 @@ async fn get_token(
     })
     .await?;
     if let Some(val) = &result {
-        cache.0.lock().unwrap().insert(key, val.clone());
+        cache
+            .0
+            .lock()
+            .unwrap()
+            .insert(REFRESH_TOKEN_KEY.to_string(), val.clone());
     }
     Ok(result)
 }
 
 #[tauri::command]
-async fn delete_token(key: String, cache: tauri::State<'_, KeyringCache>) -> Result<(), String> {
-    cache.0.lock().unwrap().remove(&key);
-    let key_for_keyring = key.clone();
+async fn delete_token(cache: tauri::State<'_, KeyringCache>) -> Result<(), String> {
+    cache.0.lock().unwrap().remove(REFRESH_TOKEN_KEY);
     let service = keyring_service();
     run_keyring_blocking(move || {
-        let entry = keyring::Entry::new(&service, &key_for_keyring).map_err(|e| e.to_string())?;
+        let entry = keyring::Entry::new(&service, REFRESH_TOKEN_KEY).map_err(|e| e.to_string())?;
         match entry.delete_credential() {
             Ok(()) => Ok(()),
             Err(keyring::Error::NoEntry) => Ok(()), // already gone — idempotent
