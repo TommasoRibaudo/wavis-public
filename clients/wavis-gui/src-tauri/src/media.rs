@@ -8,6 +8,8 @@
 #[cfg(target_os = "windows")]
 use serde::Deserialize;
 use serde::Serialize;
+#[cfg(target_os = "linux")]
+use std::io::Read;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "linux")]
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle as StdJoinHandle;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::{
-    io::{Read, Write},
+    io::Write,
     net::{TcpListener, TcpStream},
     time::Duration,
 };
@@ -36,6 +38,7 @@ use wavis_client_shared::livekit_connection::RealLiveKitConnection;
 use wavis_client_shared::passthrough_filter::PassthroughFilters;
 use wavis_client_shared::room_session::LiveKitConnection;
 
+use crate::local_http_guard;
 #[cfg(target_os = "linux")]
 use crate::screen_capture;
 #[cfg(target_os = "windows")]
@@ -374,18 +377,32 @@ fn handle_windows_i420_stream(
     stream
         .set_nodelay(true)
         .map_err(|e| format!("I420 stream set_nodelay failed: {e}"))?;
-    let mut req = [0u8; 1024];
-    let _ = stream
-        .read(&mut req)
-        .map_err(|e| format!("I420 stream request read failed: {e}"))?;
-    let header = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: application/octet-stream\r\n",
-        "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n",
-        "Pragma: no-cache\r\n",
-        "Connection: close\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "\r\n"
+    let Some((req, head_end)) = local_http_guard::read_request_head(&mut stream)
+        .map_err(|e| format!("I420 stream request read failed: {e}"))?
+    else {
+        return Ok(());
+    };
+    let head = String::from_utf8_lossy(&req[..head_end]);
+    let target = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    if !local_http_guard::target_has_valid_token(target) {
+        let _ = stream.write_all(local_http_guard::reject_response(403, "Forbidden").as_bytes());
+        return Err("I420 stream request without a valid token".to_string());
+    }
+    let header = format!(
+        concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n",
+            "Pragma: no-cache\r\n",
+            "Connection: close\r\n",
+            "{cors}",
+            "\r\n"
+        ),
+        cors = local_http_guard::cors_headers(&head)
     );
     stream
         .write_all(header.as_bytes())
@@ -451,24 +468,23 @@ fn handle_remote_screen_share_stream(
         .set_nodelay(true)
         .map_err(|e| format!("set_nodelay failed: {e}"))?;
 
-    let mut req = Vec::with_capacity(4096);
-    while !req.windows(4).any(|window| window == b"\r\n\r\n") && req.len() < 16 * 1024 {
-        let mut chunk = [0u8; 1024];
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|e| format!("stream request read failed: {e}"))?;
-        if read == 0 {
-            return Ok(());
-        }
-        req.extend_from_slice(&chunk[..read]);
-    }
+    let Some((req, head_end)) = local_http_guard::read_request_head(&mut stream)
+        .map_err(|e| format!("stream request read failed: {e}"))?
+    else {
+        return Ok(());
+    };
 
-    let request = String::from_utf8_lossy(&req);
+    let request = String::from_utf8_lossy(&req[..head_end]);
     let target = request
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
+    if !local_http_guard::target_has_valid_token(target) {
+        let _ = stream.write_all(local_http_guard::reject_response(403, "Forbidden").as_bytes());
+        return Err("stream request without a valid token".to_string());
+    }
+    let cors = local_http_guard::cors_headers(&request);
     let identity = target
         .split_once('?')
         .and_then(|(_, query)| query_param(query, "identity"))
@@ -480,17 +496,20 @@ fn handle_remote_screen_share_stream(
         .is_some_and(|value| value == "raw");
 
     if use_raw_stream {
-        return handle_remote_screen_share_raw_stream(stream, frames, identity);
+        return handle_remote_screen_share_raw_stream(stream, frames, identity, &cors);
     }
 
-    let header = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: multipart/x-mixed-replace; boundary=wavisframe\r\n",
-        "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n",
-        "Pragma: no-cache\r\n",
-        "Connection: close\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "\r\n"
+    let header = format!(
+        concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: multipart/x-mixed-replace; boundary=wavisframe\r\n",
+            "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n",
+            "Pragma: no-cache\r\n",
+            "Connection: close\r\n",
+            "{cors}",
+            "\r\n"
+        ),
+        cors = cors
     );
     stream
         .write_all(header.as_bytes())
@@ -534,15 +553,19 @@ fn handle_remote_screen_share_raw_stream(
     mut stream: TcpStream,
     frames: Arc<Mutex<std::collections::HashMap<String, LatestRemoteScreenShareFrame>>>,
     identity: String,
+    cors: &str,
 ) -> Result<(), String> {
-    let header = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: application/octet-stream\r\n",
-        "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n",
-        "Pragma: no-cache\r\n",
-        "Connection: close\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "\r\n"
+    let header = format!(
+        concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n",
+            "Pragma: no-cache\r\n",
+            "Connection: close\r\n",
+            "{cors}",
+            "\r\n"
+        ),
+        cors = cors
     );
     stream
         .write_all(header.as_bytes())
@@ -3578,8 +3601,9 @@ pub fn screen_share_get_i420_stream_url(state: State<'_, MediaState>) -> Result<
         return Err("Windows I420 stream server is unavailable".to_string());
     }
     Ok(format!(
-        "http://127.0.0.1:{}/screen-share/i420",
-        state.windows_i420_stream_port
+        "http://127.0.0.1:{}/screen-share/i420?token={}",
+        state.windows_i420_stream_port,
+        local_http_guard::launch_token()
     ))
 }
 
@@ -3832,9 +3856,10 @@ pub fn media_get_screen_share_stream_url(
         return Err("remote screen share stream server is unavailable".to_string());
     }
     Ok(format!(
-        "http://127.0.0.1:{}/screen-share.mjpeg?identity={}",
+        "http://127.0.0.1:{}/screen-share.mjpeg?identity={}&token={}",
         state.remote_screen_share_stream_port,
-        percent_encode(&identity)
+        percent_encode(&identity),
+        local_http_guard::launch_token()
     ))
 }
 
@@ -3847,9 +3872,10 @@ fn media_get_screen_share_raw_stream_url(
         return Err("remote screen share stream server is unavailable".to_string());
     }
     Ok(format!(
-        "http://127.0.0.1:{}/screen-share.raw?identity={}&format=raw",
+        "http://127.0.0.1:{}/screen-share.raw?identity={}&format=raw&token={}",
         state.remote_screen_share_stream_port,
-        percent_encode(&identity)
+        percent_encode(&identity),
+        local_http_guard::launch_token()
     ))
 }
 

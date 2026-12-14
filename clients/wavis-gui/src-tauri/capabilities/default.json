@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for all windows (production)",
-  "windows": ["main", "screen-share-*", "share-picker", "share-indicator", "watch-all", "watch-all-diagnostics", "camera-popout", "diagnostics"],
+  "description": "Full capabilities for the main window (and the VITE_DIAGNOSTICS-only diagnostics window). Pop-out windows get the much smaller 'popout' set instead.",
+  "windows": ["main", "diagnostics"],
   "permissions": [
     "core:default",
     "core:window:default",
@@ -27,9 +27,7 @@
     {
       "identifier": "http:default",
       "allow": [
-        { "url": "https://*:*" },
-        { "url": "https://*" },
-        { "url": "http://*.us-east-2.elb.amazonaws.com" },
+        { "url": "https://d1d06fp0adg6ml.cloudfront.net/*" },
         { "url": "http://localhost:*" },
         { "url": "http://127.0.0.1:*" }
       ]

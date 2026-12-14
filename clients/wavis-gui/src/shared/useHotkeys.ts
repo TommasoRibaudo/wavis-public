@@ -30,15 +30,17 @@ export function useHotkeys(): HotkeyDisplays {
   });
 
   useEffect(() => {
-    void Promise.all([getMuteHotkey(), getWatchAllHotkey(), getFocusMainHotkey()]).then(
-      ([mute, watchAll, focusMain]) => {
+    void Promise.all([getMuteHotkey(), getWatchAllHotkey(), getFocusMainHotkey()])
+      .then(([mute, watchAll, focusMain]) => {
         setHotkeys({
           mute: formatForDisplay(mute),
           watchAll: formatForDisplay(watchAll),
           focusMain: formatForDisplay(focusMain),
         });
-      },
-    );
+      })
+      // Pop-out windows have no settings-store access (restricted Tauri
+      // capability), so the read is denied there: keep the default labels.
+      .catch(() => {});
   }, []);
 
   return hotkeys;

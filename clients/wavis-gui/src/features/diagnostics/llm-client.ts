@@ -6,8 +6,7 @@
  * Falls back to offline mode when the backend LLM service is unavailable.
  */
 
-import { apiFetch, apiPublicFetch } from '@shared/api';
-import type { CapturedContext } from './bug-report';
+import { bugReportFetch, type CapturedContext } from './bug-report';
 
 // ─── Types ─────────────────────────────────────────────────────────
 
@@ -75,20 +74,13 @@ export async function analyzeBugReport(
       })) ?? null,
   };
 
-  // Try authenticated first, fall back to public (anonymous users)
-  let result: { category: string; questions: LlmQuestion[]; needs_follow_up: boolean };
-  try {
-    result = await apiFetch<typeof result>('/bug-report/analyze', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-  } catch {
-    // If auth fails (e.g. not logged in), try public endpoint
-    result = await apiPublicFetch<typeof result>('/bug-report/analyze', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-  }
+  // Signed-in only: the backend rejects anonymous /bug-report* calls, and
+  // bugReportFetch turns that into BugReportSignInRequiredError.
+  const result = await bugReportFetch<{
+    category: string;
+    questions: LlmQuestion[];
+    needs_follow_up: boolean;
+  }>('/bug-report/analyze', JSON.stringify(body));
 
   return {
     category: result.category,
@@ -119,20 +111,10 @@ export async function generateIssueBody(
     category,
   };
 
-  let result: { title: string; body: string };
-  try {
-    result = await apiFetch<typeof result>('/bug-report/generate-body', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-  } catch {
-    result = await apiPublicFetch<typeof result>('/bug-report/generate-body', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-  }
-
-  return result;
+  return bugReportFetch<{ title: string; body: string }>(
+    '/bug-report/generate-body',
+    JSON.stringify(body),
+  );
 }
 
 /**
