@@ -53,7 +53,7 @@ sha1 = "0.10"
 ipnet = "2"
 argon2 = "0.5"
 aes-gcm = "0.10"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.13", features = ["json"] }
 zeroize = { version = "1", features = ["derive"] }
 dotenvy = "0.15"
 clap = { version = "4", features = ["derive"] }
