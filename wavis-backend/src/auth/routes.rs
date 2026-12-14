@@ -377,8 +377,10 @@ pub async fn recover(
     }
     app_state.recovery_rate_limiter.record_ip(client_ip, now);
 
-    // Per-recovery_id rate limit check (pre-check only; record AFTER DB lookup
-    // confirms the recovery_id exists — avoids creating a rate-limiter oracle).
+    // Per-recovery_id rate limit. The attempt is recorded right after the check,
+    // before the DB lookup and Argon2 run, for known and unknown ids alike:
+    // recording after the work let parallel requests all pass the check, and
+    // recording only for known ids made the limiter itself an existence oracle.
     let retry_after_secs = app_state
         .recovery_rate_limiter
         .seconds_until_recovery_id(&body.recovery_id, now);
@@ -391,6 +393,9 @@ pub async fn recover(
         );
         return Err(rate_limited_response(retry_after_secs));
     }
+    app_state
+        .recovery_rate_limiter
+        .record_recovery_id(&body.recovery_id, now);
 
     let result = auth::recover_account(
         &app_state.db_pool,
@@ -409,10 +414,6 @@ pub async fn recover(
 
     match result {
         Ok(reg) => {
-            // Record per-recovery_id attempt only when recovery_id was found in DB.
-            app_state
-                .recovery_rate_limiter
-                .record_recovery_id(&body.recovery_id, now);
             warn!(
                 recovery_id = %redact_token(&body.recovery_id),
                 new_device_id = %reg.device_id,
@@ -426,14 +427,6 @@ pub async fn recover(
             }))
         }
         Err(ref err) => {
-            // Record per-recovery_id attempt for PhraseVerificationFailed
-            // (recovery_id was found but phrase was wrong).
-            if matches!(err, AuthError::PhraseVerificationFailed) {
-                app_state
-                    .recovery_rate_limiter
-                    .record_recovery_id(&body.recovery_id, now);
-            }
-            // RecoveryIdNotFound: do NOT record per-recovery_id attempt.
             let reason = match err {
                 AuthError::PhraseVerificationFailed => "phrase_mismatch",
                 AuthError::RecoveryIdNotFound => "recovery_id_not_found",
@@ -691,6 +684,22 @@ pub async fn rotate_phrase(
     user: AuthenticatedUser,
     Json(body): Json<RotatePhraseRequest>,
 ) -> Result<StatusCode, AuthErrorResponse> {
+    // Rotation verifies the current phrase, so a stolen access token could use
+    // it to guess the phrase, and every call costs two Argon2id runs. Reuse the
+    // strict per-recovery_id window (default 3/hour), keyed per user.
+    let now = Instant::now();
+    let rotate_key = format!("rotate:{}", user.user_id);
+    let retry_after_secs = app_state
+        .recovery_rate_limiter
+        .seconds_until_recovery_id(&rotate_key, now);
+    if retry_after_secs.is_some() {
+        warn!(user_id = %user.user_id, "phrase rotate rate-limited");
+        return Err(rate_limited_response(retry_after_secs));
+    }
+    app_state
+        .recovery_rate_limiter
+        .record_recovery_id(&rotate_key, now);
+
     let result = auth::rotate_phrase(
         &app_state.db_pool,
         user.user_id,

@@ -13,3 +13,9 @@ crash.log
 
 # Backend config contains real S3 bucket name — keep local only
 **/backend.tf
+
+# Local copies and backups that can carry real values or state
+*.tfvars.*
+*-backup.json
+*.bak
+!*.tfvars.example

@@ -140,7 +140,11 @@ async fn verify_origin(req: Request, next: Next) -> Response {
             .get("x-origin-verify")
             .and_then(|v| v.to_str().ok());
         match header_val {
-            Some(val) if val == secret => {}
+            Some(val)
+                if bool::from(subtle::ConstantTimeEq::ct_eq(
+                    val.as_bytes(),
+                    secret.as_bytes(),
+                )) => {}
             _ => return StatusCode::FORBIDDEN.into_response(),
         }
     }

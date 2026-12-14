@@ -35,7 +35,7 @@ pub struct PhraseHash {
 
 /// Pre-computed dummy verifier for timing equalization on unknown Recovery IDs.
 /// Generated at startup, lives in memory only (never persisted to DB).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DummyVerifier {
     /// Random salt used for the dummy hash.
     pub salt: Vec<u8>,
