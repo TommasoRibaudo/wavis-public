@@ -1,11 +1,11 @@
-name: Deploy Dev ECS
+name: Deploy Dev
 
 on:
   push:
     branches: [dev]
     # Only deploy when something the backend image / deploy scripts / smoke
     # tests actually use has changed — docs or GUI-only pushes skip the whole
-    # docker build + ECS cycle. workflow_dispatch always deploys.
+    # docker build + box deploy. workflow_dispatch always deploys.
     paths:
       - 'wavis-backend/**'
       - 'shared/**'
@@ -29,13 +29,9 @@ env:
   AWS_REGION: us-east-2
   AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
   ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-  ECS_CLUSTER: wavis-dev-backend
-  ECS_SERVICE: wavis-dev-backend
-  CONTAINER_NAME: wavis-backend
   HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
-  # 'single_box' = backend runs on the LiveKit instance (dev-ecs single_box.tf):
-  # ECS steps are skipped and the box is updated over SSM instead.
-  SINGLE_BOX: ${{ vars.WAVIS_DEV_TOPOLOGY == 'single_box' }}
+  # The Lightsail box's SSM node ID (mi-...), see
+  # infrastructure/environments/dev-ecs/lightsail_box.tf.
   BOX_INSTANCE_ID: ${{ vars.LIVEKIT_INSTANCE_ID }}
   BOX_IMAGE_TAG_PARAM: /wavis/dev-single-box/BACKEND_IMAGE_TAG
 
@@ -51,7 +47,7 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Remove Tauri GUI crate from workspace
         run: sed -i '/"clients\/wavis-gui\/src-tauri"/d' Cargo.toml
       - name: Install system dependencies
@@ -59,8 +55,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libglib2.0-dev libasound2-dev libva-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-${{ runner.os }}
           save-if: 'false'
@@ -72,18 +68,12 @@ jobs:
     needs: [ci-gate]
     runs-on: ubuntu-latest
     outputs:
-      previous_taskdef: ${{ steps.capture_taskdef.outputs.arn }}
-      # 'true' once update-service has run — rollback is only meaningful
-      # after the service was actually repointed at the new task definition.
-      service_updated: ${{ steps.update_service.outputs.updated }}
-      # Single box: image tag (= commit SHA) live before this deploy, and
-      # whether the box was running (a stopped box picks up the tag at boot).
+      # Image tag (= commit SHA) live before this deploy.
       previous_box_tag: ${{ steps.box_tag.outputs.previous }}
-      box_running: ${{ steps.box_state.outputs.running }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Mask deployment values
         run: |
@@ -107,28 +97,17 @@ jobs:
           exit "$missing"
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@1.93.1
+        uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96 # 1.93.1
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           mask-aws-account-id: true
 
-      - name: Capture current task definition ARN
-        id: capture_taskdef
-        if: env.SINGLE_BOX != 'true'
-        run: |
-          ARN=$(aws ecs describe-services \
-            --cluster "$ECS_CLUSTER" \
-            --services "$ECS_SERVICE" \
-            --query 'services[0].taskDefinition' \
-            --output text)
-          echo "arn=$ARN" >> "$GITHUB_OUTPUT"
-
       - name: Log in to Amazon ECR
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
 
       - name: Build and push backend image
         id: image
@@ -140,9 +119,8 @@ jobs:
           docker push "$ECR_REPOSITORY:$IMAGE_SHA_TAG"
           echo "image=$ECR_REPOSITORY:$IMAGE_SHA_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Publish image tag for the single box
+      - name: Publish image tag for the box
         id: box_tag
-        if: env.SINGLE_BOX == 'true'
         run: |
           set -euo pipefail
           PREVIOUS=$(aws ssm get-parameter --name "$BOX_IMAGE_TAG_PARAM" --query Parameter.Value --output text)
@@ -155,216 +133,23 @@ jobs:
           fi
           aws ssm put-parameter --name "$BOX_IMAGE_TAG_PARAM" --value "$GITHUB_SHA" --overwrite > /dev/null
 
-      - name: Check whether the single box is running
-        id: box_state
-        if: env.SINGLE_BOX == 'true'
-        run: |
-          set -euo pipefail
-          echo "::add-mask::$BOX_INSTANCE_ID"
-          STATE=$(aws ec2 describe-instances --instance-ids "$BOX_INSTANCE_ID" --query 'Reservations[0].Instances[0].State.Name' --output text)
-          echo "running=$([ "$STATE" = running ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          [ "$STATE" = running ] || echo "Box is $STATE; it will start on $GITHUB_SHA at its next boot."
-
-      - name: Deploy to the single box
-        if: env.SINGLE_BOX == 'true' && steps.box_state.outputs.running == 'true'
+      - name: Deploy to the box
         run: bash deploy/ci-run-on-box.sh "$BOX_INSTANCE_ID" "$GITHUB_SHA"
 
-      - name: Single box health check
-        if: env.SINGLE_BOX == 'true' && steps.box_state.outputs.running == 'true'
+      - name: Health check
         run: curl --fail --silent --show-error --max-time 15 "$HEALTHCHECK_URL"
 
-      - name: Render ECS task definition
-        if: env.SINGLE_BOX != 'true'
-        env:
-          IMAGE_URI: ${{ steps.image.outputs.image }}
-        run: |
-          set -euo pipefail
-          aws ecs describe-task-definition \
-            --task-definition "$ECS_SERVICE" \
-            --query taskDefinition > task-definition.json
-
-          jq --arg IMAGE "$IMAGE_URI" --arg NAME "$CONTAINER_NAME" '
-            del(
-              .taskDefinitionArn,
-              .revision,
-              .status,
-              .requiresAttributes,
-              .compatibilities,
-              .registeredAt,
-              .registeredBy
-            )
-            | .containerDefinitions = (
-                .containerDefinitions
-                | map(if .name == $NAME then .image = $IMAGE else . end)
-              )
-          ' task-definition.json > task-definition-rendered.json
-
-      - name: Register ECS task definition
-        id: register
-        if: env.SINGLE_BOX != 'true'
-        run: |
-          set -euo pipefail
-          TASKDEF_ARN=$(
-            aws ecs register-task-definition \
-              --cli-input-json file://task-definition-rendered.json \
-              --query 'taskDefinition.taskDefinitionArn' \
-              --output text
-          )
-          echo "taskdef_arn=$TASKDEF_ARN" >> "$GITHUB_OUTPUT"
-
-      - name: Update ECS service
-        id: update_service
-        if: env.SINGLE_BOX != 'true'
-        run: |
-          set -euo pipefail
-          aws ecs update-service \
-            --cluster "$ECS_CLUSTER" \
-            --service "$ECS_SERVICE" \
-            --task-definition "${{ steps.register.outputs.taskdef_arn }}" \
-            --query 'service.serviceArn' \
-            --output text > /dev/null
-          echo "updated=true" >> "$GITHUB_OUTPUT"
-
-      - name: Wait for ECS stability
-        if: env.SINGLE_BOX != 'true'
-        run: |
-          set -euo pipefail
-          aws ecs wait services-stable \
-            --cluster "$ECS_CLUSTER" \
-            --services "$ECS_SERVICE"
-
-      - name: Health check
-        if: env.SINGLE_BOX != 'true'
-        run: |
-          set -euo pipefail
-          curl --fail --silent --show-error --max-time 15 "$HEALTHCHECK_URL"
-
-  # ── Stage 2b: Deploy LiveKit (parallel to backend deploy) ──────────────
-  # Triggers `deploy/ssm-deploy-livekit.sh` on the LiveKit EC2 instance via
-  # AWS Systems Manager. The on-instance script pulls the current `dev` branch,
-  # renders the LiveKit config from SSM secrets, runs docker compose, and
-  # health-checks port 7880. We only poll for completion here — all real work
-  # happens on the instance.
-  #
-  # Skipped automatically if the required repo variables aren't set
-  # (LIVEKIT_INSTANCE_ID, LIVEKIT_DEPLOY_ROLE_ARN). This keeps the workflow
-  # green for forks and for the colocated mode where LiveKit shares the
-  # backend host.
-  deploy-livekit:
-    name: Deploy LiveKit (SSM)
-    runs-on: ubuntu-latest
-    needs: [ci-gate]
-    # Single box: LiveKit is (re)started by the backend deploy job instead.
-    if: ${{ vars.LIVEKIT_INSTANCE_ID != '' && vars.LIVEKIT_DEPLOY_ROLE_ARN != '' && vars.WAVIS_DEV_TOPOLOGY != 'single_box' }}
-
-    steps:
-      - name: Mask LiveKit deploy values
-        env:
-          LIVEKIT_DEPLOY_ROLE_ARN: ${{ vars.LIVEKIT_DEPLOY_ROLE_ARN }}
-          LIVEKIT_INSTANCE_ID: ${{ vars.LIVEKIT_INSTANCE_ID }}
-        run: |
-          set -euo pipefail
-          for name in LIVEKIT_DEPLOY_ROLE_ARN LIVEKIT_INSTANCE_ID; do
-            if [ -n "${!name-}" ]; then
-              echo "::add-mask::${!name}"
-            fi
-          done
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.LIVEKIT_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          mask-aws-account-id: true
-
-      - name: Trigger LiveKit deploy via SSM
-        id: ssm
-        env:
-          LIVEKIT_INSTANCE_ID: ${{ vars.LIVEKIT_INSTANCE_ID }}
-        run: |
-          set -euo pipefail
-          CMD_ID=$(
-            aws ssm send-command \
-              --document-name "AWS-RunShellScript" \
-              --instance-ids "$LIVEKIT_INSTANCE_ID" \
-              --comment "Deploy LiveKit @ ${GITHUB_SHA::8}" \
-              --parameters 'commands=["bash ~/wavis/deploy/ssm-deploy-livekit.sh"]' \
-              --cloud-watch-output-config "CloudWatchOutputEnabled=true" \
-              --query "Command.CommandId" \
-              --output text
-          )
-          echo "command_id=$CMD_ID" >> "$GITHUB_OUTPUT"
-          echo "SSM command ID: $CMD_ID"
-
-      - name: Wait for LiveKit deploy to finish
-        env:
-          LIVEKIT_INSTANCE_ID: ${{ vars.LIVEKIT_INSTANCE_ID }}
-          CMD_ID: ${{ steps.ssm.outputs.command_id }}
-        run: |
-          set -euo pipefail
-          # Poll for up to 10 minutes (60 * 10s). The on-instance deploy
-          # typically completes in 30-90s; the buffer covers cold-start and
-          # docker pulls.
-          for attempt in $(seq 1 60); do
-            STATUS=$(
-              aws ssm get-command-invocation \
-                --command-id "$CMD_ID" \
-                --instance-id "$LIVEKIT_INSTANCE_ID" \
-                --query "Status" \
-                --output text 2>/dev/null || echo "Pending"
-            )
-            case "$STATUS" in
-              Success)
-                echo "LiveKit deploy succeeded."
-                exit 0
-                ;;
-              Cancelled|TimedOut|Failed)
-                echo "::error::LiveKit deploy ended with status: $STATUS"
-                exit 1
-                ;;
-              *)
-                echo "Status: $STATUS (attempt $attempt/60)"
-                sleep 10
-                ;;
-            esac
-          done
-          echo "::error::Timed out waiting for SSM command $CMD_ID to complete."
-          exit 1
-
-      - name: Fetch SSM command output
-        if: always() && steps.ssm.outputs.command_id != ''
-        env:
-          LIVEKIT_INSTANCE_ID: ${{ vars.LIVEKIT_INSTANCE_ID }}
-          CMD_ID: ${{ steps.ssm.outputs.command_id }}
-        run: |
-          set +e
-          echo "--- stdout ---"
-          aws ssm get-command-invocation \
-            --command-id "$CMD_ID" \
-            --instance-id "$LIVEKIT_INSTANCE_ID" \
-            --query "StandardOutputContent" \
-            --output text
-          echo "--- stderr ---"
-          aws ssm get-command-invocation \
-            --command-id "$CMD_ID" \
-            --instance-id "$LIVEKIT_INSTANCE_ID" \
-            --query "StandardErrorContent" \
-            --output text
 
   # ── Stage 3: Post-deploy smoke gate ─────────────────────────────────────
   # Runs against the real CloudFront URL — tests the full client-visible path,
-  # not just the ECS health check endpoint.
+  # not just the box's health check endpoint.
   smoke:
     name: Smoke tests (live backend)
-    needs: [deploy, deploy-livekit]
-    # Run smoke even when deploy-livekit is skipped (no instance configured)
-    # but not when it failed.
-    # A stopped single box was not deployed to, so there is nothing to smoke.
-    if: ${{ always() && needs.deploy.result == 'success' && (needs.deploy-livekit.result == 'success' || needs.deploy-livekit.result == 'skipped') && (vars.WAVIS_DEV_TOPOLOGY != 'single_box' || needs.deploy.outputs.box_running == 'true') }}
+    needs: [deploy]
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Mask smoke values
         env:
@@ -407,86 +192,24 @@ jobs:
           SMOKE_TIMEOUT_SECS: "10"
         run: python tools/smoke/smoke.py
 
+
   # ── Stage 4: Rollback ────────────────────────────────────────────────────
-  # Reverts the ECS service to the task definition revision that was live
-  # before this deploy. ECS task definition revisions are immutable — the
-  # previous revision is always available without any git operations.
-  #
-  # Fires when smoke failed, OR when the deploy job itself failed AFTER
-  # repointing the service (health check / stability wait) — previously that
-  # path left the broken task definition live with no rollback because smoke
-  # never ran.
-  rollback:
-    name: Rollback ECS to previous task definition
-    needs: [deploy, smoke]
-    if: >-
-      always() &&
-      needs.deploy.outputs.previous_taskdef != '' &&
-      (
-        needs.smoke.result == 'failure' ||
-        (needs.deploy.result == 'failure' && needs.deploy.outputs.service_updated == 'true')
-      )
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Mask rollback values
-        env:
-          PREVIOUS_TASKDEF: ${{ needs.deploy.outputs.previous_taskdef }}
-        run: |
-          set -euo pipefail
-          for name in AWS_ROLE_ARN PREVIOUS_TASKDEF; do
-            if [ -n "${!name-}" ]; then
-              echo "::add-mask::${!name}"
-            fi
-          done
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          mask-aws-account-id: true
-
-      - name: Roll back ECS service
-        env:
-          PREVIOUS_TASKDEF: ${{ needs.deploy.outputs.previous_taskdef }}
-        run: |
-          set -euo pipefail
-          echo "Smoke tests failed. Rolling back to previous task definition."
-          aws ecs update-service \
-            --cluster "$ECS_CLUSTER" \
-            --service "$ECS_SERVICE" \
-            --task-definition "$PREVIOUS_TASKDEF" \
-            --query 'service.serviceArn' \
-            --output text > /dev/null
-
-      - name: Wait for rollback stability
-        run: |
-          set -euo pipefail
-          aws ecs wait services-stable \
-            --cluster "$ECS_CLUSTER" \
-            --services "$ECS_SERVICE"
-          echo "Rollback complete."
-
-  # ── Stage 4b: Rollback (single box) ──────────────────────────────────────
   # Image tags are commit SHAs, so the previous tag is also the commit whose
   # compose file and scripts match it: put it back and re-run the box deploy.
   rollback-single-box:
-    name: Rollback single box to previous image
+    name: Rollback box to previous image
     needs: [deploy, smoke]
     if: >-
       always() &&
-      vars.WAVIS_DEV_TOPOLOGY == 'single_box' &&
-      needs.deploy.outputs.box_running == 'true' &&
       needs.deploy.outputs.previous_box_tag != '' &&
       (needs.smoke.result == 'failure' || needs.deploy.result == 'failure')
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}

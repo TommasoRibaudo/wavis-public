@@ -10,7 +10,6 @@
 # Tauri GUI client
 clients/wavis-gui/dist/
 clients/wavis-gui/node_modules/
-clients/wavis-gui/package-lock.json
 clients/wavis-gui/src-tauri/gen/
 clients/wavis-gui/src-tauri/target/
 infrastructure/wavis-backend-dev-jey.pem
@@ -44,7 +43,6 @@ __pycache__/
 *.pem
 *.pub
 wavis-deploy-key*
-infrastructure/environments/dev/wavis-deploy-key*
 
 # Agent memory tooling (local-only, never pushed)
 tools/agent-memory/

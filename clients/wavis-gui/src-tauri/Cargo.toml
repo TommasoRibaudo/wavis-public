@@ -42,6 +42,8 @@ cpal = "0.15"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
+# Per-launch token for the loopback media/helper servers (local_http_guard.rs).
+getrandom = "0.3"
 # Process memory / child process enumeration for diagnostics window (env-gated).
 # 0.32 API: System::new(), refresh_processes(ProcessesToUpdate::All, false), p.memory(), p.parent()
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }

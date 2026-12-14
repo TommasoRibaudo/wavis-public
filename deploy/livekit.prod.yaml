@@ -1,4 +1,7 @@
-port: 7880
+# Signaling. 3001 sits next to the backend's 3000 so one CloudFront-only
+# Lightsail firewall rule covers exactly both (lightsail_box.tf); must match
+# local.livekit_signaling_port in infrastructure/environments/dev-ecs/main.tf.
+port: 3001
 bind_addresses:
   - "0.0.0.0"
 
@@ -29,8 +32,9 @@ redis:
 # and would not validate against this server. See the spec addendum at
 # .kiro/specs/turn-credentials-audit/design.md (Addendum: LiveKit auth).
 #
-# tls_port: 0 means TURN-over-TCP-only on 3478. Promote to TURNS in a
-# follow-up once an FQDN + cert are provisioned.
+# TURN/UDP on 3478 only: tls_port 0 means no TURN/TLS listener, and the
+# embedded server has no plain TURN/TCP one. Promote to TURNS in a follow-up
+# once an FQDN + cert are provisioned.
 turn:
   enabled: true
   udp_port: 3478

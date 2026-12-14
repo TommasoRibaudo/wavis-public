@@ -12,8 +12,12 @@ REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONF_DIR="/etc/wavis"
 COMPOSE=(docker compose -p wavis -f "${REPO_DIR}/deploy/docker-compose.single-box.yml" --env-file "${CONF_DIR}/compose.env")
 
-TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
-export AWS_REGION=$(curl -fsS -H "X-aws-ec2-metadata-token: ${TOKEN}" http://169.254.169.254/latest/meta-data/placement/region)
+# The box has no EC2 instance metadata; its user_data writes the region and
+# where SSM put its credentials (lightsail_box.tf).
+set -a
+# shellcheck source=/dev/null
+. "${CONF_DIR}/host.env"
+set +a
 BOX_PREFIX="/wavis/dev-single-box"
 
 install -d -m 0700 "$CONF_DIR"
@@ -38,7 +42,7 @@ install -m 600 /dev/null "${CONF_DIR}/compose.env"
 
 env_value() { grep -m1 "^$1=" "${CONF_DIR}/compose.env" | cut -d= -f2-; }
 
-# 3. LiveKit config: same template and substitution as ssm-deploy-livekit.sh.
+# 3. LiveKit config, rendered from deploy/livekit.prod.yaml.
 LIVEKIT_API_KEY=$(env_value LIVEKIT_API_KEY)
 LIVEKIT_API_SECRET=$(env_value LIVEKIT_API_SECRET)
 RENDER_TMP=$(mktemp)
@@ -60,7 +64,7 @@ aws ecr get-login-password | docker login --username AWS --password-stdin "${ECR
 
 # 5. Health check (backend waits for Postgres, so allow a cold start).
 for _ in $(seq 1 60); do
-  if curl -fsS --max-time 3 http://127.0.0.1:3000/health >/dev/null && curl -fsS --max-time 3 http://127.0.0.1:7880/ >/dev/null; then
+  if curl -fsS --max-time 3 http://127.0.0.1:3000/health >/dev/null && curl -fsS --max-time 3 http://127.0.0.1:3001/ >/dev/null; then
     echo "Wavis is up (backend ${BACKEND_IMAGE_TAG})."
     docker image prune -f >/dev/null
     exit 0

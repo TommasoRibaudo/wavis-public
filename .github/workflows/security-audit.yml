@@ -35,20 +35,20 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           clean: true
 
       # No apt build deps needed: cargo-deny/cargo-cyclonedx are prebuilt
       # binaries and only read Cargo.lock / cargo metadata — nothing compiles.
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@1.93.1
+        uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96 # 1.93.1
 
       # Key is scoped with '-audit-' so this job stops sharing (and thrashing)
       # a cache key with nightly-stress, which stores different content under
       # the same lockfile hash.
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -59,7 +59,7 @@ jobs:
       # Prebuilt binaries (seconds) instead of `cargo install` (minutes of
       # compilation on every run).
       - name: Install cargo-deny and cargo-cyclonedx
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny,cargo-cyclonedx
 
@@ -83,7 +83,7 @@ jobs:
 
       - name: Upload SBOM artifact
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: ./**/bom.xml

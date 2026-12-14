@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_shell::ShellExt;
 use wavis_client_shared::room_session::LiveKitConnection;
 
+use crate::local_http_guard;
 use crate::media::MediaState;
 
 const LOG: &str = "[wavis:external-share-helper]";
@@ -95,48 +96,23 @@ fn run_server(listener: TcpListener, inner: Arc<Mutex<Inner>>, app: AppHandle) {
     }
 }
 
+/// Largest frame the helper page may upload. Frames are PNGs capped at
+/// 1920x1080 by the page (about 8.3 MB uncompressed RGBA), so 16 MiB leaves
+/// headroom while refusing anything that could exhaust memory.
+const MAX_FRAME_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Largest JSON event body (`{ sessionId, event, message }`).
+const MAX_EVENT_BODY_BYTES: usize = 64 * 1024;
+
 fn handle_connection(
     mut stream: TcpStream,
     inner: Arc<Mutex<Inner>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let mut req_bytes = Vec::with_capacity(16384);
-    let mut header_end = None;
-    let mut content_length = 0usize;
-
-    while header_end.is_none() {
-        let mut chunk = [0u8; 4096];
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|e| format!("helper read failed: {e}"))?;
-        if read == 0 {
-            break;
-        }
-        req_bytes.extend_from_slice(&chunk[..read]);
-        header_end = find_header_end(&req_bytes);
-        if let Some(end) = header_end {
-            let header_text = String::from_utf8_lossy(&req_bytes[..end]);
-            content_length = header_text
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    if name.eq_ignore_ascii_case("content-length") {
-                        value.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0);
-            break;
-        }
-    }
-
-    if req_bytes.is_empty() {
+    let Some((req_bytes, header_end)) = local_http_guard::read_request_head(&mut stream)
+        .map_err(|e| format!("helper read failed: {e}"))?
+    else {
         return Ok(());
-    }
-
-    let header_end =
-        header_end.ok_or_else(|| "helper request missing header terminator".to_string())?;
+    };
     let req = String::from_utf8_lossy(&req_bytes[..header_end]);
     let mut lines = req.lines();
     let request_line = lines
@@ -146,7 +122,39 @@ fn handle_connection(
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
 
+    // Every route, the page included, needs the per-launch token: the page
+    // embeds it, so serving the page without it would hand the token out.
+    if !local_http_guard::target_has_valid_token(target) {
+        respond_json(&mut stream, 403, "{\"error\":\"forbidden\"}")?;
+        return Err("helper request without a valid token".to_string());
+    }
+
+    let (path, query) = split_target(target);
+
+    let body_limit = match (method, path.as_str()) {
+        ("POST", "/api/frame") => MAX_FRAME_BODY_BYTES,
+        ("POST", "/api/event") => MAX_EVENT_BODY_BYTES,
+        _ => 0,
+    };
+    let content_length = match local_http_guard::header_value(&req, "content-length") {
+        None => 0,
+        Some(value) => match value.parse::<usize>() {
+            Ok(len) => len,
+            Err(_) => {
+                respond_json(&mut stream, 400, "{\"error\":\"bad content-length\"}")?;
+                return Err("helper request with an invalid Content-Length".to_string());
+            }
+        },
+    };
+    if content_length > body_limit {
+        respond_json(&mut stream, 413, "{\"error\":\"body too large\"}")?;
+        return Err(format!(
+            "helper request body too large: {content_length} > {body_limit} ({method} {path})"
+        ));
+    }
+
     let mut body = req_bytes[header_end + 4..].to_vec();
+    body.truncate(content_length);
     while body.len() < content_length {
         let mut extra = vec![0u8; content_length - body.len()];
         let extra_read = stream
@@ -157,8 +165,6 @@ fn handle_connection(
         }
         body.extend_from_slice(&extra[..extra_read]);
     }
-
-    let (path, query) = split_target(target);
 
     match (method, path.as_str()) {
         ("GET", "/helper") => respond_html(
@@ -208,11 +214,6 @@ fn handle_connection(
 
     Ok(())
 }
-
-fn find_header_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|window| window == b"\r\n\r\n")
-}
-
 fn respond_html(stream: &mut TcpStream, html: &str) -> Result<(), String> {
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
@@ -227,11 +228,14 @@ fn respond_html(stream: &mut TcpStream, html: &str) -> Result<(), String> {
 fn respond_json(stream: &mut TcpStream, status: u16, body: &str) -> Result<(), String> {
     let status_text = match status {
         200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let resp = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         status,
         status_text,
         body.len(),
@@ -337,6 +341,7 @@ fn process_helper_event(payload: HelperEvent, inner: &Arc<Mutex<Inner>>, app: &A
 }
 
 fn helper_html(session_id: String) -> String {
+    let token = local_http_guard::launch_token();
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -367,6 +372,7 @@ fn helper_html(session_id: String) -> String {
   </main>
   <script type="module">
     const sessionId = {session_id:?};
+    const authQuery = 'token=' + encodeURIComponent({token:?});
     const statusEl = document.getElementById('status');
     const errorEl = document.getElementById('error');
     const startBtn = document.getElementById('start');
@@ -382,7 +388,7 @@ fn helper_html(session_id: String) -> String {
 
     const notify = async (event, message = null) => {{
       try {{
-        await fetch('/api/event', {{
+        await fetch(`/api/event?${{authQuery}}`, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify({{ sessionId, event, message }}),
@@ -416,7 +422,7 @@ fn helper_html(session_id: String) -> String {
             else reject(new Error('failed to encode frame'));
           }}, 'image/png');
         }});
-        const res = await fetch(`/api/frame?session=${{encodeURIComponent(sessionId)}}`, {{
+        const res = await fetch(`/api/frame?session=${{encodeURIComponent(sessionId)}}&${{authQuery}}`, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'image/png' }},
           cache: 'no-store',
@@ -478,7 +484,7 @@ fn helper_html(session_id: String) -> String {
     const controlTimer = setInterval(async () => {{
       if (!started || stopped) return;
       try {{
-        const res = await fetch(`/api/control?session=${{encodeURIComponent(sessionId)}}`, {{ cache: 'no-store' }});
+        const res = await fetch(`/api/control?session=${{encodeURIComponent(sessionId)}}&${{authQuery}}`, {{ cache: 'no-store' }});
         const body = await res.json();
         if (body.stopRequested) {{
           await stopShare(false);
@@ -490,7 +496,7 @@ fn helper_html(session_id: String) -> String {
     window.addEventListener('beforeunload', () => {{
       clearInterval(controlTimer);
       if (started && !stopped) {{
-        navigator.sendBeacon('/api/event', new Blob([JSON.stringify({{ sessionId, event: 'stopped' }})], {{ type: 'application/json' }}));
+        navigator.sendBeacon(`/api/event?${{authQuery}}`, new Blob([JSON.stringify({{ sessionId, event: 'stopped' }})], {{ type: 'application/json' }}));
       }}
       stopTracks();
     }});
@@ -502,7 +508,7 @@ fn helper_html(session_id: String) -> String {
       stopped = false;
 
       try {{
-        const sessionRes = await fetch(`/api/session?session=${{encodeURIComponent(sessionId)}}`, {{ cache: 'no-store' }});
+        const sessionRes = await fetch(`/api/session?session=${{encodeURIComponent(sessionId)}}&${{authQuery}}`, {{ cache: 'no-store' }});
         if (!sessionRes.ok) throw new Error('helper session expired');
 
         stream = await navigator.mediaDevices.getDisplayMedia({{
@@ -608,7 +614,10 @@ pub fn external_share_start(
         });
     }
 
-    let url = format!("http://127.0.0.1:{port}/helper?session={session_id}");
+    let url = format!(
+        "http://127.0.0.1:{port}/helper?session={session_id}&token={}",
+        local_http_guard::launch_token()
+    );
     #[allow(deprecated)]
     app.shell()
         .open(url, None)

@@ -406,3 +406,47 @@ async fn host_can_kick_mute_revoke_in_own_room() {
     let kicked = recv_type(&mut r_host, "participant_kicked").await;
     assert_eq!(kicked["participantId"], guest_id);
 }
+
+// ============================================================
+// Guest cannot InviteCreate → "unauthorized"
+// (room invites are Host-only; a guest minting invites lets
+// strangers into the room)
+// ============================================================
+#[tokio::test]
+async fn guest_cannot_create_invite() {
+    let (addr, state) = start_server().await;
+
+    let (mut s_host, mut r_host) = ws_connect(addr, &state).await;
+    let _host_id = join_sfu(&mut s_host, &mut r_host, "auth-invite-create").await;
+
+    let (mut s_guest, mut r_guest) = ws_connect(addr, &state).await;
+    let _guest_id = join_sfu(&mut s_guest, &mut r_guest, "auth-invite-create").await;
+    let _ = recv_type(&mut r_host, "participant_joined").await;
+    drain(&mut r_host).await;
+
+    ws_send(&mut s_guest, json!({"type":"invite_create","maxUses":1})).await;
+    let err = recv_type(&mut r_guest, "error").await;
+    assert_eq!(err["message"], "unauthorized");
+
+    // Host can still create invites.
+    ws_send(&mut s_host, json!({"type":"invite_create","maxUses":1})).await;
+    let _ = recv_type(&mut r_host, "invite_created").await;
+}
+
+// ============================================================
+// Legacy Join / CreateRoom into a `channel-` room id is rejected
+// (channel voice must go through JoinVoice's membership/ban checks)
+// ============================================================
+#[tokio::test]
+async fn legacy_join_into_channel_room_is_rejected() {
+    let (addr, state) = start_server().await;
+
+    let (mut s, mut r) = ws_connect(addr, &state).await;
+    ws_send(
+        &mut s,
+        json!({"type":"join","roomId":"channel-00000000-0000-0000-0000-000000000000-abc123","roomType":"sfu"}),
+    )
+    .await;
+    let err = recv_type(&mut r, "error").await;
+    assert_eq!(err["message"], "invalid room ID");
+}

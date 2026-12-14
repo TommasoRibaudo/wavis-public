@@ -398,9 +398,16 @@ pub async fn handle_sfu_leave(
     room_id: &str,
     peer_id: &str,
 ) -> Result<Vec<OutboundSignal>, SfuError> {
-    let sfu_handle = state
-        .get_room_info(room_id)
-        .and_then(|info| info.sfu_handle);
+    let room_info = state.get_room_info(room_id);
+    let sfu_handle = room_info.as_ref().and_then(|info| info.sfu_handle.clone());
+    // Channel sessions join LiveKit as their user_id, not their peer_id
+    // (`livekit_identity`), so removal must target that identity.
+    let user_id = room_info.as_ref().and_then(|info| {
+        info.participants
+            .iter()
+            .find(|p| p.participant_id == peer_id)
+            .and_then(|p| p.user_id.clone())
+    });
 
     // Reclaim any hidden viewer identities this peer was issued so their
     // viewer windows are disconnected from the SFU along with the peer.
@@ -411,7 +418,9 @@ pub async fn handle_sfu_leave(
 
     if let Some(ref handle) = sfu_handle {
         // Best-effort: log errors but continue with state cleanup
-        let _ = bridge.remove_participant(handle, peer_id).await;
+        let _ = bridge
+            .remove_participant(handle, livekit_identity(peer_id, user_id.as_deref()))
+            .await;
         for viewer_id in &viewer_ids {
             let _ = bridge.remove_participant(handle, viewer_id).await;
         }
@@ -486,30 +495,27 @@ pub async fn handle_kick(
         ));
     }
 
-    // Verify target is in the room
-    let target_in_room = state
-        .get_room_info(room_id)
-        .map(|info| {
-            info.participants
-                .iter()
-                .any(|p| p.participant_id == target_id)
-        })
-        .unwrap_or(false);
-
-    if !target_in_room {
+    // Verify target is in the room, and capture its user_id: channel sessions
+    // join LiveKit as their user_id (`livekit_identity`), so removing by
+    // peer_id would leave a kicked/banned user connected to the media plane.
+    let room_info = state.get_room_info(room_id);
+    let Some(target) = room_info.as_ref().and_then(|info| {
+        info.participants
+            .iter()
+            .find(|p| p.participant_id == target_id)
+    }) else {
         return Err(SfuError::ParticipantError(format!(
             "target participant {target_id} not in room"
         )));
-    }
+    };
+    let target_identity = livekit_identity(target_id, target.user_id.as_deref()).to_string();
 
     // Get SFU handle for LiveKit removal
-    let sfu_handle = state
-        .get_room_info(room_id)
-        .and_then(|info| info.sfu_handle);
+    let sfu_handle = room_info.as_ref().and_then(|info| info.sfu_handle.clone());
 
     // Best-effort: remove participant from LiveKit (Req 4.5)
     if let Some(ref handle) = sfu_handle
-        && let Err(e) = bridge.remove_participant(handle, target_id).await
+        && let Err(e) = bridge.remove_participant(handle, &target_identity).await
     {
         tracing::warn!(
             room_id = %room_id,
@@ -724,7 +730,9 @@ pub async fn handle_create_room(
     sfu_available: bool,
 ) -> Result<Vec<OutboundSignal>, CreateRoomError> {
     let room_id_trimmed = room_id.trim();
-    if room_id_trimmed.is_empty() {
+    // `channel-` ids belong to channel voice sessions (JoinVoice), which carry
+    // membership/ban checks; legacy CreateRoom must not squat on them.
+    if room_id_trimmed.is_empty() || room_id_trimmed.starts_with("channel-") {
         return Err(CreateRoomError::InvalidRoomId);
     }
 
@@ -1185,6 +1193,74 @@ mod tests {
                     if participant_id == "user-2-vw-w1"
             )),
             "kick must remove the target's viewer identities from the SFU"
+        );
+    }
+
+    fn set_participant_user_id(state: &InMemoryRoomState, peer_id: &str, user_id: &str) {
+        state.update_room_info("room-1", |info| {
+            for p in info.participants.iter_mut() {
+                if p.participant_id == peer_id {
+                    p.user_id = Some(user_id.to_string());
+                }
+            }
+        });
+    }
+
+    fn removed_ids(bridge: &MockSfuBridge) -> Vec<String> {
+        bridge
+            .get_calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                MockSfuCall::RemoveParticipant { participant_id, .. } => Some(participant_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn kick_removes_channel_participant_by_user_id_identity() {
+        // Channel sessions join LiveKit as user_id; a kick that removes the
+        // peer_id leaves the kicked user connected to the media plane.
+        let bridge = MockSfuBridge::new();
+        let state = make_state();
+        join_livekit_room(&bridge, &state, "peer-1").await;
+        join_livekit_room(&bridge, &state, "peer-2").await;
+        set_participant_user_id(&state, "peer-2", "user-2");
+
+        handle_kick(
+            &bridge,
+            &state,
+            "room-1",
+            "peer-1",
+            ParticipantRole::Host,
+            "peer-2",
+        )
+        .await
+        .unwrap();
+
+        let removed = removed_ids(&bridge);
+        assert!(
+            removed.iter().any(|id| id == "user-2"),
+            "kick must remove the LiveKit identity (user_id), removed: {removed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn leave_removes_channel_participant_by_user_id_identity() {
+        let bridge = MockSfuBridge::new();
+        let state = make_state();
+        join_livekit_room(&bridge, &state, "peer-1").await;
+        join_livekit_room(&bridge, &state, "peer-2").await;
+        set_participant_user_id(&state, "peer-2", "user-2");
+
+        handle_sfu_leave(&bridge, &state, "room-1", "peer-2")
+            .await
+            .unwrap();
+
+        let removed = removed_ids(&bridge);
+        assert!(
+            removed.iter().any(|id| id == "user-2"),
+            "leave must remove the LiveKit identity (user_id), removed: {removed:?}"
         );
     }
 

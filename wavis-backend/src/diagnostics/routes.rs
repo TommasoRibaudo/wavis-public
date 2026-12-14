@@ -13,17 +13,18 @@
 //! **Key invariants:**
 //! - Input validation (size limits, field lengths) runs before any domain
 //!   call or external API interaction.
-//! - Rate limiting is enforced per IP and per user to prevent abuse.
-//! - Auth is performed inline (not via the extractor) because the endpoint
-//!   needs the raw token for identity without rejecting unauthenticated
-//!   submissions outright.
+//! - All three endpoints require an authenticated user (`AuthenticatedUser`
+//!   extractor). Anonymous submissions were removed: they let anyone on the
+//!   internet open issues and spend the LLM budget.
+//! - Rate limiting is enforced per IP and per user. Attempts are recorded
+//!   BEFORE the GitHub/LLM call, so parallel requests cannot all pass the
+//!   check while the first one is still in flight.
 //!
 //! **Layering:** handlers → domain → state. This module never calls GitHub
 //! or LLM APIs directly — those go through trait-abstracted domain clients.
 
 use crate::app_state::AppState;
-use crate::auth::auth::check_session_epoch;
-use crate::auth::jwt::validate_access_token_with_rotation;
+use crate::auth::extractor::AuthenticatedUser;
 use crate::diagnostics::bug_report::{AuthenticatedIdentity, BugReportError, ValidatedBugReport};
 use crate::diagnostics::llm_client::{BugReportContext, LlmError, LlmQuestion, QaPair};
 use crate::error::ErrorResponse;
@@ -36,7 +37,6 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Instant;
 use tracing::warn;
-use uuid::Uuid;
 
 type DiagnosticsErrorResponse = (StatusCode, HeaderMap, Json<ErrorResponse>);
 
@@ -70,66 +70,6 @@ pub struct BugReportResponse {
     pub issue_url: String,
 }
 
-// ---------------------------------------------------------------------------
-// Authenticated identity (inline extraction)
-// ---------------------------------------------------------------------------
-
-/// Authenticated user identity extracted from Bearer token.
-/// Used only within this handler — not a reusable Axum extractor.
-struct AuthUser {
-    user_id: Uuid,
-    device_id: Uuid,
-}
-
-/// Extract authenticated user from headers, if present.
-///
-/// - No Authorization header → Ok(None) (anonymous).
-/// - Authorization header present but invalid → Err(401).
-/// - Authorization header present and valid → Ok(Some(AuthUser)).
-async fn try_extract_auth(
-    headers: &HeaderMap,
-    state: &AppState,
-) -> Result<Option<AuthUser>, DiagnosticsErrorResponse> {
-    let header_value = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        Some(v) => v,
-        None => return Ok(None), // No header → anonymous
-    };
-
-    // Header present — MUST validate. Failure = 401, not anonymous.
-    let token = header_value
-        .strip_prefix("Bearer ")
-        .ok_or_else(auth_reject)?;
-
-    let (user_id, device_id, token_epoch) = validate_access_token_with_rotation(
-        token,
-        &state.auth_jwt_secret,
-        state
-            .auth_jwt_secret_previous
-            .as_deref()
-            .map(|v| v.as_slice()),
-    )
-    .map_err(|_| auth_reject())?;
-
-    // Verify the device has not been revoked.
-    let revoked_at: Option<Option<chrono::DateTime<chrono::Utc>>> =
-        sqlx::query_scalar("SELECT revoked_at FROM devices WHERE device_id = $1")
-            .bind(device_id)
-            .fetch_optional(&state.db_pool)
-            .await
-            .map_err(|_| auth_reject())?;
-
-    match revoked_at {
-        Some(None) => {} // device exists and is not revoked
-        _ => return Err(auth_reject()),
-    }
-
-    check_session_epoch(&state.db_pool, &user_id, token_epoch)
-        .await
-        .map_err(|_| auth_reject())?;
-
-    Ok(Some(AuthUser { user_id, device_id }))
-}
-
 fn error_response(status: StatusCode, error: &str) -> DiagnosticsErrorResponse {
     (
         status,
@@ -152,10 +92,6 @@ fn rate_limited_response(retry_after_secs: u64) -> DiagnosticsErrorResponse {
             error: format!("rate limit exceeded, retry after {}s", retry_after_secs),
         }),
     )
-}
-
-fn auth_reject() -> DiagnosticsErrorResponse {
-    error_response(StatusCode::UNAUTHORIZED, "authentication failed")
 }
 
 // ---------------------------------------------------------------------------
@@ -183,15 +119,12 @@ pub fn validate_bug_report_fields(req: &BugReportRequest) -> Option<&'static str
 pub async fn submit_bug_report(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    user: AuthenticatedUser,
     headers: HeaderMap,
     Json(payload): Json<BugReportRequest>,
 ) -> Result<(StatusCode, Json<BugReportResponse>), DiagnosticsErrorResponse> {
     let client_ip = extract_client_ip(&ConnectInfo(addr), &headers, &state.ip_config);
     let now = Instant::now();
-
-    // --- Extract optional auth (inline, not via Axum extractor) ---
-    // Absent header → anonymous (None). Present but invalid → 401.
-    let user = try_extract_auth(&headers, &state).await?;
 
     // --- Rate limit: per-IP ---
     if let Some(retry_secs) = state
@@ -202,36 +135,41 @@ pub async fn submit_bug_report(
         return Err(rate_limited_response(retry_secs));
     }
 
-    // --- Rate limit: per-user_id (if authenticated) ---
-    if let Some(ref auth_user) = user
-        && let Some(retry_secs) = state
-            .bug_report_rate_limiter
-            .seconds_until_retry_user(auth_user.user_id, now)
+    // --- Rate limit: per-user_id ---
+    if let Some(retry_secs) = state
+        .bug_report_rate_limiter
+        .seconds_until_retry_user(user.user_id, now)
     {
         warn!(
-            user_id = %auth_user.user_id,
+            user_id = %user.user_id,
             retry_after = retry_secs,
             "bug report rate limit exceeded (user)"
         );
         return Err(rate_limited_response(retry_secs));
     }
 
-    // --- Ban check: reject banned users ---
-    if let Some(ref auth_user) = user {
-        let is_banned: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bug_report_bans WHERE user_id = $1)")
-                .bind(auth_user.user_id)
-                .fetch_one(&state.db_pool)
-                .await
-                .unwrap_or(false);
+    // Count the attempt now, before any await: recording only after the GitHub
+    // call let parallel requests all pass the check above.
+    state.bug_report_rate_limiter.record_ip(client_ip, now);
+    state.bug_report_rate_limiter.record_user(user.user_id, now);
 
-        if is_banned {
-            warn!(user_id = %auth_user.user_id, "bug report blocked: user is banned");
-            return Err(error_response(
-                StatusCode::FORBIDDEN,
-                "bug report submission blocked",
-            ));
-        }
+    // --- Ban check: reject banned users (fail closed on DB error) ---
+    let is_banned: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bug_report_bans WHERE user_id = $1)")
+            .bind(user.user_id)
+            .fetch_one(&state.db_pool)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "bug report ban check failed");
+                error_response(StatusCode::SERVICE_UNAVAILABLE, "try again later")
+            })?;
+
+    if is_banned {
+        warn!(user_id = %user.user_id, "bug report blocked: user is banned");
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "bug report submission blocked",
+        ));
     }
 
     // --- Validate payload size (decoded) ---
@@ -268,9 +206,9 @@ pub async fn submit_bug_report(
     };
 
     // --- Build domain types ---
-    let identity = user.as_ref().map(|u| AuthenticatedIdentity {
-        user_id: u.user_id,
-        device_id: u.device_id,
+    let identity = Some(AuthenticatedIdentity {
+        user_id: user.user_id,
+        device_id: user.device_id,
     });
 
     let validated = ValidatedBugReport {
@@ -289,17 +227,7 @@ pub async fn submit_bug_report(
     )
     .await
     {
-        Ok(issue_url) => {
-            // Record successful submission for rate limiting.
-            state.bug_report_rate_limiter.record_ip(client_ip, now);
-            if let Some(ref auth_user) = user {
-                state
-                    .bug_report_rate_limiter
-                    .record_user(auth_user.user_id, now);
-            }
-
-            Ok((StatusCode::CREATED, Json(BugReportResponse { issue_url })))
-        }
+        Ok(issue_url) => Ok((StatusCode::CREATED, Json(BugReportResponse { issue_url }))),
         Err(e) => {
             let (status, msg) = map_bug_report_error(&e);
             warn!(error = %e, "bug report submission failed");
@@ -347,18 +275,24 @@ pub struct GenerateBodyResponse {
 pub async fn analyze_bug_report(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    user: AuthenticatedUser,
     headers: HeaderMap,
     Json(payload): Json<AnalyzeRequest>,
 ) -> Result<Json<AnalyzeResponse>, DiagnosticsErrorResponse> {
     let client_ip = extract_client_ip(&ConnectInfo(addr), &headers, &state.ip_config);
     let now = Instant::now();
 
-    // Rate limit: per-IP using the separate daily LLM rate limiter (5/day)
+    // Rate limit: per-IP + per-user on the separate daily LLM rate limiter (5/day)
     if let Some(retry_secs) = state
         .llm_rate_limiter
         .seconds_until_retry_ip(client_ip, now)
+        .or_else(|| {
+            state
+                .llm_rate_limiter
+                .seconds_until_retry_user(user.user_id, now)
+        })
     {
-        warn!(ip = %client_ip, retry_after = retry_secs, "LLM analyze rate limit exceeded (IP)");
+        warn!(ip = %client_ip, retry_after = retry_secs, "LLM analyze rate limit exceeded");
         return Err(rate_limited_response(retry_secs));
     }
 
@@ -376,6 +310,10 @@ pub async fn analyze_bug_report(
         ));
     }
 
+    // Count the attempt before the LLM call (which spends API budget).
+    state.llm_rate_limiter.record_ip(client_ip, now);
+    state.llm_rate_limiter.record_user(user.user_id, now);
+
     let previous = payload.previous_answers.as_deref();
 
     match state
@@ -383,14 +321,11 @@ pub async fn analyze_bug_report(
         .analyze_bug_report(&payload.description, &payload.context, previous)
         .await
     {
-        Ok(analysis) => {
-            state.llm_rate_limiter.record_ip(client_ip, now);
-            Ok(Json(AnalyzeResponse {
-                category: analysis.category,
-                questions: analysis.questions,
-                needs_follow_up: analysis.needs_follow_up,
-            }))
-        }
+        Ok(analysis) => Ok(Json(AnalyzeResponse {
+            category: analysis.category,
+            questions: analysis.questions,
+            needs_follow_up: analysis.needs_follow_up,
+        })),
         Err(e) => {
             warn!(error = %e, "LLM analyze failed");
             let (status, msg) = map_llm_error(&e);
@@ -406,16 +341,22 @@ pub async fn analyze_bug_report(
 pub async fn generate_bug_report_body(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    user: AuthenticatedUser,
     headers: HeaderMap,
     Json(payload): Json<GenerateBodyRequest>,
 ) -> Result<Json<GenerateBodyResponse>, DiagnosticsErrorResponse> {
     let client_ip = extract_client_ip(&ConnectInfo(addr), &headers, &state.ip_config);
     let now = Instant::now();
 
-    // Rate limit: per-IP using the separate daily LLM rate limiter (5/day)
+    // Rate limit: per-IP + per-user on the separate daily LLM rate limiter (5/day)
     if let Some(retry_secs) = state
         .llm_rate_limiter
         .seconds_until_retry_ip(client_ip, now)
+        .or_else(|| {
+            state
+                .llm_rate_limiter
+                .seconds_until_retry_user(user.user_id, now)
+        })
     {
         return Err(rate_limited_response(retry_secs));
     }
@@ -427,6 +368,10 @@ pub async fn generate_bug_report_body(
         ));
     }
 
+    // Count the attempt before the LLM call (which spends API budget).
+    state.llm_rate_limiter.record_ip(client_ip, now);
+    state.llm_rate_limiter.record_user(user.user_id, now);
+
     match state
         .llm_client
         .generate_issue_body(
@@ -437,13 +382,10 @@ pub async fn generate_bug_report_body(
         )
         .await
     {
-        Ok(result) => {
-            state.llm_rate_limiter.record_ip(client_ip, now);
-            Ok(Json(GenerateBodyResponse {
-                title: result.title,
-                body: result.body,
-            }))
-        }
+        Ok(result) => Ok(Json(GenerateBodyResponse {
+            title: result.title,
+            body: result.body,
+        })),
         Err(e) => {
             warn!(error = %e, "LLM generate body failed");
             let (status, msg) = map_llm_error(&e);

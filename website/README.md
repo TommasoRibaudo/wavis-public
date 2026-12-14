@@ -57,7 +57,7 @@ Google Forms returns an opaque (`no-cors`) response, so the form validates the e
 
 ## Deploy
 
-`infrastructure/environments/dev/website.tf` provisions a private S3 bucket and a dedicated CloudFront distribution (separate from the API distribution). The `.github/workflows/deploy-website.yml` workflow builds the export and syncs it to S3, then invalidates CloudFront, on pushes to `main` that touch `website/**`.
+Hosting is not provisioned. `infrastructure/environments/dev/website.tf` (a private S3 bucket plus its own CloudFront distribution) was never applied and was removed with the legacy `dev` environment in December 2026; recover it from git history if the site ever ships. The `.github/workflows/deploy-website.yml` workflow builds the export and syncs it to S3, then invalidates CloudFront, on pushes to `main` that touch `website/**`.
 
 ## Replacing the app mock with a screenshot
 

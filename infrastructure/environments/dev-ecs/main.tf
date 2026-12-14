@@ -6,14 +6,6 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 5.0"
     }
-    archive = {
-      source  = "hashicorp/archive"
-      version = "~> 2.4"
-    }
-    random = {
-      source  = "hashicorp/random"
-      version = "~> 3.6"
-    }
   }
 }
 
@@ -23,9 +15,7 @@ provider "aws" {
   # Apply Wavis-standard tags to every resource that supports tags. Per-resource
   # `tags` blocks (via `merge(local.tags, ...)`) still work — they merge with
   # these defaults. This is what guarantees the cost-allocation tags show up on
-  # auto-created sub-resources (e.g. the LiveKit EBS root volume, ACM cert,
-  # CloudWatch alarms missing explicit `tags = local.tags`, ECS task-def
-  # revisions, DynamoDB tables, etc.).
+  # resources without an explicit `tags = local.tags`.
   default_tags {
     tags = {
       Project     = "wavis"
@@ -55,15 +45,11 @@ provider "aws" {
   }
 }
 
-data "aws_availability_zones" "available" {
-  state = "available"
-}
+data "aws_caller_identity" "current" {}
 
 locals {
   project = "wavis"
   env     = var.environment_name
-
-  azs = slice(data.aws_availability_zones.available.names, 0, 2)
 
   tags = {
     Project     = local.project
@@ -73,32 +59,33 @@ locals {
     ManagedBy   = "terraform"
   }
 
-  # true when the ALB + ECS + RDS tier exists: not paused, not single box.
-  active = !var.paused && !var.single_box
+  ssm_prefix = "/${local.project}/${local.env}"
 
-  ssm_prefix  = "/${local.project}/${local.env}"
-  use_route53 = var.route53_hosted_zone_id != ""
+  # LiveKit signaling sits right after the backend port so one CloudFront-only
+  # firewall rule covers exactly the two (lightsail_box.tf). Must match
+  # `port` in deploy/livekit.prod.yaml.
+  livekit_signaling_port = 3001
 
   config = {
     REQUIRE_TLS                       = "false"
     TRUST_PROXY_HEADERS               = "true"
     RUST_LOG                          = "info"
-    POSTGRES_USER                     = var.rds_master_username
-    POSTGRES_DB                       = var.rds_db_name
+    POSTGRES_USER                     = "wavis"
+    POSTGRES_DB                       = "wavis"
     REQUIRE_INVITE_CODE               = "true"
     MAX_ROOM_PARTICIPANTS             = "6"
     INVITE_SWEEP_INTERVAL_SECS        = "60"
     SFU_JWT_ISSUER                    = "wavis-backend"
     SFU_TOKEN_TTL_SECS                = "600"
     REFRESH_TOKEN_TTL_DAYS            = "180"
-    GITHUB_BUG_REPORT_REPO            = "TommasoRibaudo/wavis-public"
+    GITHUB_BUG_REPORT_REPO            = "TommasoRibaudo/wavis-bug-reports" # private: reports carry user data
     BUG_REPORT_RATE_LIMIT_MAX         = "5"
     BUG_REPORT_RATE_LIMIT_WINDOW_SECS = "3600"
     LLM_RATE_LIMIT_MAX                = "5"
     LLM_RATE_LIMIT_WINDOW_SECS        = "86400"
     BUG_REPORT_LLM_MODEL              = "claude-sonnet-4-20250514"
-    # Single box: backend and LiveKit share the host network namespace.
-    LIVEKIT_HOST        = var.single_box ? "ws://127.0.0.1:7880" : "ws://${aws_eip.livekit.public_ip}:7880"
+    # Backend and LiveKit share the box's host network namespace.
+    LIVEKIT_HOST        = "ws://127.0.0.1:${local.livekit_signaling_port}"
     LIVEKIT_PUBLIC_HOST = "wss://${aws_cloudfront_distribution.backend.domain_name}"
     # TURN configuration intentionally absent in dev-ecs.
     #
@@ -164,30 +151,15 @@ locals {
     RDS_MASTER_PASSWORD     = "CHANGE-ME-rds-master-password"
     CF_ORIGIN_SECRET        = "CHANGE-ME-cf-origin-secret"
     GITHUB_BUG_REPORT_TOKEN = "CHANGE-ME-github-bug-report-token"
-    GITHUB_DEPLOY_KEY       = "CHANGE-ME-github-deploy-key"
     BUG_REPORT_LLM_API_KEY  = "CHANGE-ME-bug-report-llm-api-key"
     ADMIN_TOKEN             = "CHANGE-ME-admin-token"
   }
 
-  backend_secret_keys = toset([
-    for key in keys(local.secrets) : key
-  ])
-
-  backend_certificate_arn = var.backend_enable_https ? (
-    var.backend_certificate_arn != "" ? var.backend_certificate_arn : aws_acm_certificate.backend[0].arn
-  ) : ""
-  # Non-secret backend env for the single box, from the same local.config the
-  # ECS task uses. Kept in one Terraform-owned SSM param (aws_ssm_parameter.
-  # single_box_env) because the per-key /wavis/dev config params ignore value
+  # Non-secret backend env for the box, from local.config. Kept in one
+  # Terraform-owned SSM param (aws_ssm_parameter.single_box_env) because the per-key /wavis/dev config params ignore value
   # changes and can be stale.
   # Lives outside ssm_prefix so deploy/fetch-ssm-env.sh (recursive over
   # ssm_prefix) does not pick it up as a key.
   single_box_env_param = "/${local.project}/${local.env}-single-box/backend.env"
   single_box_env       = join("\n", [for key, value in local.config : "${key}=${value}"])
-
-  livekit_instance_id           = var.create_livekit_instance ? aws_instance.livekit[0].id : data.aws_instance.livekit[0].id
-  livekit_public_ip             = aws_eip.livekit.public_ip
-  livekit_eip_hostname          = "ec2-${replace(aws_eip.livekit.public_ip, ".", "-")}.${var.region}.compute.amazonaws.com"
-  livekit_private_ip            = var.create_livekit_instance ? aws_instance.livekit[0].private_ip : data.aws_instance.livekit[0].private_ip
-  livekit_instance_profile_name = var.create_livekit_instance ? aws_iam_instance_profile.livekit[0].name : null
 }
