@@ -539,7 +539,11 @@ pub(crate) async fn dispatch_message(
             }
 
             let room_id = payload.room_id.trim().to_string();
-            if room_id.is_empty() {
+            // `channel-` rooms are joined only via JoinVoice, which enforces
+            // channel membership and bans. A legacy Join with a room invite
+            // would bypass both (and leave the session without a user_id, so
+            // ban-eject could never find it).
+            if room_id.is_empty() || room_id.starts_with("channel-") {
                 ctx.app_state.connections.send_to(
                     ctx.peer_id,
                     &SignalingMessage::Error(ErrorPayload {
@@ -1258,6 +1262,23 @@ pub(crate) async fn dispatch_message(
             DispatchOutcome::Continue
         }
         SignalingMessage::InviteCreate(payload) => {
+            // Only the Host of a legacy (non-channel) room may mint room invites.
+            // Channel voice access is governed by channel membership, and a room
+            // invite into a channel session would let non-members (or banned
+            // users) in through the legacy Join path.
+            let authorized = ctx
+                .session
+                .as_ref()
+                .is_some_and(|s| s.channel_id.is_none() && s.role == ParticipantRole::Host);
+            if !authorized {
+                ctx.app_state.connections.send_to(
+                    ctx.peer_id,
+                    &SignalingMessage::Error(ErrorPayload {
+                        message: "unauthorized".to_string(),
+                    }),
+                );
+                return DispatchOutcome::Continue;
+            }
             // Use session identity for sender (Req 2.3, 2.4)
             let sender_id = ctx
                 .session

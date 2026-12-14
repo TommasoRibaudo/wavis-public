@@ -481,6 +481,22 @@ async fn test36d_create_room_empty_id() {
     assert_eq!(err2["message"], "invalid room ID");
 }
 
+/// CreateRoom cannot claim a `channel-` room id (reserved for JoinVoice sessions).
+#[tokio::test]
+async fn create_room_with_channel_prefix_rejected() {
+    let (addr, state) = start_server(false).await;
+
+    let (mut sink, mut stream) = ws_connect(addr, &state).await;
+
+    ws_send(
+        &mut sink,
+        json!({"type":"create_room","roomId":"channel-squat","roomType":"sfu"}),
+    )
+    .await;
+    let err = recv_type(&mut stream, "error").await;
+    assert_eq!(err["message"], "invalid room ID");
+}
+
 /// Â§36e: CreateRoom while already in a room â†’ "already joined"
 #[tokio::test]
 async fn test36e_create_room_while_in_room() {
