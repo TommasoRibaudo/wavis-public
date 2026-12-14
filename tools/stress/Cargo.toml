@@ -33,7 +33,7 @@ shared = { path = "../../shared" }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "migrate"] }
 base64 = "0.22"
 hmac = "0.12"
-sha1 = "0.10"
+sha1 = "0.11"
 
 [dev-dependencies]
 proptest = "1"
