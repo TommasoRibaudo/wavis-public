@@ -107,12 +107,19 @@ export class ViewerRoomConnection {
   private watches = new Map<string, Set<WatchCallback>>();
   /** identity → currently delivered MediaStream. */
   private streams = new Map<string, MediaStream>();
+  /**
+   * True while this window is hidden (minimized). Watched publications stay
+   * subscribed but the SFU stops forwarding video, so a minimized viewer
+   * costs no egress; restoring the window re-enables them.
+   */
+  private hidden = document.visibilityState === 'hidden';
 
   constructor(opts: ViewerRoomConnectionOptions) {
     this.windowLabel = opts.windowLabel;
     this.onConnectionError = opts.onConnectionError;
     this.onConnected = opts.onConnected;
     this.windowId = makeViewerWindowId();
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   /**
@@ -191,6 +198,7 @@ export class ViewerRoomConnection {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.generation += 1;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -439,9 +447,26 @@ export class ViewerRoomConnection {
 
   private pinPublication(publication: ScreenSharePublicationLike): void {
     publication.setSubscribed?.(true);
-    publication.setEnabled?.(true);
+    publication.setEnabled?.(!this.hidden);
     publication.setVideoQuality?.(VideoQuality.HIGH);
   }
+
+  private readonly handleVisibilityChange = (): void => {
+    const hidden = document.visibilityState === 'hidden';
+    if (this.disposed || hidden === this.hidden) return;
+    this.hidden = hidden;
+    if (DEBUG_VIEWER_CONNECTION) {
+      console.log(
+        LOG,
+        `[${this.windowLabel}] ${hidden ? 'hidden — pausing' : 'visible — resuming'} video`,
+      );
+    }
+    for (const identity of this.watches.keys()) {
+      const participant = this.room?.remoteParticipants.get(identity);
+      const publication = participant ? pickScreenSharePublication(participant) : null;
+      publication?.setEnabled(!hidden);
+    }
+  };
 
   /* ── Stream delivery ── */
 
