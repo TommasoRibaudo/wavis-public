@@ -146,7 +146,7 @@ wavis-client-shared = { path = "../../shared", features = ["livekit", "real-back
 
 # Windows API bindings — Graphics Capture API for screen/window enumeration,
 # Win32 UI for window handle enumeration, WASAPI for audio source enumeration.
-windows = { version = "0.58", features = [
+windows = { version = "0.62", features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
