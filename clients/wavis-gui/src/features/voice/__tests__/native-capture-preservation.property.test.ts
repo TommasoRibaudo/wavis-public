@@ -13,7 +13,7 @@
  * 3c. Guard clause preservation
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import fc from 'fast-check';
 
 // ─── Mock: @tauri-apps/api/event ───────────────────────────────────
@@ -265,6 +265,21 @@ function createMockCallbacks(): MediaCallbacks {
   };
 }
 
+/** Every LiveKitModule a test creates; afterEach stops them all. */
+const liveModules = new Set<LiveKitModule>();
+
+/**
+ * Create a LiveKitModule that afterEach will stop. If a test times out, its
+ * module can still be mid-startup; stopping it makes startNativeCapture()
+ * take its concurrent-stop exit (see 3d) instead of publishing into the
+ * next test's freshly cleared publishTrack mock.
+ */
+function newModule(cbs: MediaCallbacks = createMockCallbacks()): LiveKitModule {
+  const mod = new LiveKitModule(cbs);
+  liveModules.add(mod);
+  return mod;
+}
+
 /** Drive a LiveKitModule to connected state so this.room is set. */
 async function driveToConnected(mod: LiveKitModule): Promise<void> {
   await mod.connect('wss://sfu.test', 'test-token');
@@ -279,10 +294,76 @@ async function driveToConnected(mod: LiveKitModule): Promise<void> {
   }
 }
 
+/**
+ * Aborted in afterEach. A test that times out keeps running in the
+ * background; checking its own signal at each fake-time step and at the
+ * start of each property run makes such a leaked body stop instead of
+ * advancing the next test's fake clock or clearing the shared mocks it uses.
+ */
+let currentTestSignal = new AbortController().signal;
+
+function throwIfEnded(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw new Error('test already ended (timed out); stopping leaked test body');
+  }
+}
+
+/**
+ * Advance fake time in small steps until `promise` settles (resolved or
+ * rejected). Tests run with `shouldAdvanceTime: false`, so fake time moves
+ * only when we advance it and the outcome doesn't depend on how fast the
+ * host CPU is. The cap (3000ms) is past the 2000ms first-frame timeout in
+ * startNativeCapture(), so a stuck startup still settles (as a rejection)
+ * before we give up; reaching the cap means the promise is hung.
+ */
+async function advanceUntilSettled(promise: Promise<unknown>): Promise<void> {
+  const STEP_MS = 20;
+  const MAX_FAKE_MS = 3000;
+  const signal = currentTestSignal;
+  // An object, not a `let`: TS would narrow a local boolean to `false`
+  // and miss the writes from the callbacks below.
+  const state = { settled: false };
+  promise.then(
+    () => {
+      state.settled = true;
+    },
+    () => {
+      state.settled = true;
+    },
+  );
+  for (let elapsed = 0; !state.settled && elapsed < MAX_FAKE_MS; elapsed += STEP_MS) {
+    throwIfEnded(signal);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
+  }
+  if (!state.settled) {
+    throw new Error(`promise did not settle within ${MAX_FAKE_MS}ms of fake time`);
+  }
+}
+
 // ─── Test Suite ────────────────────────────────────────────────────
 
 describe('Property 2: Preservation — Non-Race Paths Unchanged', () => {
+  let setTimeoutSpy: MockInstance<typeof setTimeout> | null = null;
+  let testAbort = new AbortController();
+
+  afterEach(async () => {
+    testAbort.abort();
+    const mods = [...liveModules];
+    liveModules.clear();
+    await Promise.allSettled(mods.map((mod) => mod.stopNativeCapture()));
+    // Restore timers here rather than in each test's own finally block: if a
+    // test times out, its body keeps running in the background, and a late
+    // vi.useRealTimers() from it would un-mock the timers of whichever test is
+    // running by then (seen on a slow macOS release build: 3a timed out, then
+    // 3d failed with "the timers APIs are not mocked").
+    setTimeoutSpy?.mockRestore();
+    setTimeoutSpy = null;
+    vi.useRealTimers();
+  });
+
   beforeEach(() => {
+    testAbort = new AbortController();
+    currentTestSignal = testAbort.signal;
     pollSeq = 0;
     pollReturnsFrames = true;
     pollRejects = false;
@@ -315,8 +396,9 @@ describe('Property 2: Preservation — Non-Race Paths Unchanged', () => {
        * and publishes the resulting track with source: ScreenShare.
        *
        * The implementation uses invoke('screen_share_poll_frame') polling via
-       * setInterval. The mock invoke returns frames which resolve the first-frame
-       * gate, then publishTrack proceeds.
+       * setTimeout. The mock invoke returns frames which resolve the first-frame
+       * gate, then publishTrack proceeds. Fake time moves only when the test
+       * advances it, so the result doesn't depend on the host's speed.
        *
        * We vary the quality preset (low=60fps, high=30fps, max=60fps) which
        * controls the targetFps via syncProfileFromPreset().
@@ -327,167 +409,148 @@ describe('Property 2: Preservation — Non-Race Paths Unchanged', () => {
         max: 60,
       };
 
-      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.useFakeTimers({ shouldAdvanceTime: false });
+      const signal = currentTestSignal;
 
-      try {
-        await fc.assert(
-          fc.asyncProperty(
-            fc.constantFrom('low', 'high', 'max'), // quality preset
-            async (quality) => {
-              const expectedFps = presetFpsMap[quality];
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom('low', 'high', 'max'), // quality preset
+          async (quality) => {
+            throwIfEnded(signal);
+            const expectedFps = presetFpsMap[quality];
 
-              // Reset mocks for each property run
-              pollSeq = 0;
-              pollReturnsFrames = true;
-              mockPublishTrack.mockClear();
-              mockAppendChild.mockClear();
-              mockFillRect.mockClear();
-              mockCaptureStream.mockClear();
-              mockUnlisten.mockClear();
-              (document.createElement as ReturnType<typeof vi.fn>).mockClear();
+            // Reset mocks for each property run
+            pollSeq = 0;
+            pollReturnsFrames = true;
+            mockPublishTrack.mockClear();
+            mockAppendChild.mockClear();
+            mockFillRect.mockClear();
+            mockCaptureStream.mockClear();
+            mockUnlisten.mockClear();
+            (document.createElement as ReturnType<typeof vi.fn>).mockClear();
 
-              // Ensure no MediaStreamTrackGenerator — force canvas fallback
-              delete (globalThis as Record<string, unknown>).MediaStreamTrackGenerator;
+            // Ensure no MediaStreamTrackGenerator — force canvas fallback
+            delete (globalThis as Record<string, unknown>).MediaStreamTrackGenerator;
 
-              const cbs = createMockCallbacks();
-              const mod = new LiveKitModule(cbs);
-              await driveToConnected(mod);
+            const cbs = createMockCallbacks();
+            const mod = newModule(cbs);
+            await driveToConnected(mod);
 
-              // Set the quality preset — syncProfileFromPreset() will derive fps
+            // Set the quality preset — syncProfileFromPreset() will derive fps
 
-              (mod as any).currentQuality = quality;
+            (mod as any).currentQuality = quality;
 
-              // Start capture — don't await yet; we need to advance timers
-              // so the polling interval fires and the Image mock's onload
-              // resolves the first-frame gate.
-              const capturePromise = mod.startNativeCapture();
+            // Start capture — don't await yet; we need to advance timers
+            // so the polling interval fires and the Image mock's onload
+            // resolves the first-frame gate.
+            const capturePromise = mod.startNativeCapture();
 
-              // Advance timers to let the polling interval fire (~16ms)
-              // and Image onload (0ms setTimeout) complete
-              for (let i = 0; i < 20; i++) {
-                await vi.advanceTimersByTimeAsync(20);
-              }
+            // Advance fake time so the poll timer fires (~16ms) and the
+            // Image onload (0ms setTimeout) completes, until startup settles
+            await advanceUntilSettled(capturePromise);
+            await capturePromise;
 
-              await capturePromise;
+            // 1. Canvas was created
+            expect(document.createElement).toHaveBeenCalledWith('canvas');
 
-              // 1. Canvas was created
-              expect(document.createElement).toHaveBeenCalledWith('canvas');
+            // 2. Canvas was appended to document.body
+            expect(mockAppendChild).toHaveBeenCalled();
 
-              // 2. Canvas was appended to document.body
-              expect(mockAppendChild).toHaveBeenCalled();
+            // 3. Canvas was primed with fillRect (the #000001 fill)
+            expect(mockFillRect).toHaveBeenCalledWith(0, 0, 1920, 1080);
 
-              // 3. Canvas was primed with fillRect (the #000001 fill)
-              expect(mockFillRect).toHaveBeenCalledWith(0, 0, 1920, 1080);
+            // 4. captureStream was called with the expected fps from the preset
+            expect(mockCaptureStream).toHaveBeenCalledWith(expectedFps);
 
-              // 4. captureStream was called with the expected fps from the preset
-              expect(mockCaptureStream).toHaveBeenCalledWith(expectedFps);
+            // 5. publishTrack was called with source: ScreenShare
+            expect(mockPublishTrack).toHaveBeenCalledTimes(1);
+            const publishArgs = mockPublishTrack.mock.calls[0] as unknown[];
+            expect(publishArgs[1]).toMatchObject({
+              source: 'screen_share',
+            });
 
-              // 5. publishTrack was called with source: ScreenShare
-              expect(mockPublishTrack).toHaveBeenCalledTimes(1);
-              const publishArgs = mockPublishTrack.mock.calls[0] as unknown[];
-              expect(publishArgs[1]).toMatchObject({
-                source: 'screen_share',
-              });
-
-              // Cleanup
-              await mod.stopNativeCapture();
-            },
-          ),
-          { numRuns: 10 },
-        );
-      } finally {
-        vi.useRealTimers();
-      }
+            // Cleanup
+            await mod.stopNativeCapture();
+          },
+        ),
+        { numRuns: 10 },
+      );
     });
   });
 
   // ── 3b. Cleanup preservation (stopNativeCapture) ───────────────
 
   it('polls native frames at the capped Windows bridge FPS interval', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
-    try {
-      pollSeq = 0;
-      pollReturnsFrames = true;
-      mockPublishTrack.mockClear();
-      delete (globalThis as Record<string, unknown>).MediaStreamTrackGenerator;
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    const spy = vi.spyOn(globalThis, 'setTimeout');
+    setTimeoutSpy = spy;
+    pollSeq = 0;
+    pollReturnsFrames = true;
+    mockPublishTrack.mockClear();
+    delete (globalThis as Record<string, unknown>).MediaStreamTrackGenerator;
 
-      const mod = new LiveKitModule(createMockCallbacks());
-      await driveToConnected(mod);
-      (mod as any).currentQuality = 'max';
+    const mod = newModule();
+    await driveToConnected(mod);
+    (mod as any).currentQuality = 'max';
 
-      const capturePromise = mod.startNativeCapture();
-      for (let i = 0; i < 20; i++) {
-        await vi.advanceTimersByTimeAsync(20);
-      }
-      await capturePromise;
+    const capturePromise = mod.startNativeCapture();
+    await advanceUntilSettled(capturePromise);
+    await capturePromise;
 
-      expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 17)).toBe(true);
-      const publishArgs = mockPublishTrack.mock.calls[0] as unknown[];
-      expect(publishArgs[1]).toMatchObject({
-        source: 'screen_share',
-        simulcast: false,
-        videoEncoding: { maxBitrate: 8_000_000, maxFramerate: 60 },
-        screenShareSimulcastLayers: [],
-      });
+    expect(spy.mock.calls.some((call) => call[1] === 17)).toBe(true);
+    const publishArgs = mockPublishTrack.mock.calls[0] as unknown[];
+    expect(publishArgs[1]).toMatchObject({
+      source: 'screen_share',
+      simulcast: false,
+      videoEncoding: { maxBitrate: 8_000_000, maxFramerate: 60 },
+      screenShareSimulcastLayers: [],
+    });
 
-      await mod.stopNativeCapture();
-    } finally {
-      setTimeoutSpy.mockRestore();
-      vi.useRealTimers();
-    }
+    await mod.stopNativeCapture();
   });
 
   it('falls back before the timeout when Rust reports repeated WGC readback failures', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      pollReturnsFrames = false;
-      const mod = new LiveKitModule(createMockCallbacks());
-      await driveToConnected(mod);
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    pollReturnsFrames = false;
+    const mod = newModule();
+    await driveToConnected(mod);
 
-      const capturePromise = mod.startNativeCapture();
-      for (let i = 0; i < 10 && !nativeCaptureFailureHandler; i++) {
-        await Promise.resolve();
-      }
-      expect(nativeCaptureFailureHandler).not.toBeNull();
-
-      nativeCaptureFailureHandler!({
-        payload: { reason: 'WGC readback failed repeatedly before first frame' },
-      });
-
-      await expect(capturePromise).rejects.toThrow(
-        'WGC readback failed repeatedly before first frame',
-      );
-      expect(mockUnlisten).toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
+    const capturePromise = mod.startNativeCapture();
+    for (let i = 0; i < 10 && !nativeCaptureFailureHandler; i++) {
+      await Promise.resolve();
     }
+    expect(nativeCaptureFailureHandler).not.toBeNull();
+
+    nativeCaptureFailureHandler!({
+      payload: { reason: 'WGC readback failed repeatedly before first frame' },
+    });
+
+    await expect(capturePromise).rejects.toThrow(
+      'WGC readback failed repeatedly before first frame',
+    );
+    expect(mockUnlisten).toHaveBeenCalled();
   });
 
   it('rejects with the invoke error when startup polling fails', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      pollRejects = true;
-      mockPublishTrack.mockClear();
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    pollRejects = true;
+    mockPublishTrack.mockClear();
 
-      const mod = new LiveKitModule(createMockCallbacks());
-      await driveToConnected(mod);
+    const mod = newModule();
+    await driveToConnected(mod);
 
-      const capturePromise = mod.startNativeCapture();
-      // Attach handler before advancing timers — the polling mock throws
-      // immediately (no async delay), so the promise rejects during the
-      // timer-advance microtask pump. Attaching first prevents an
-      // unhandled-rejection warning between creation and assertion.
-      const rejectionCheck = expect(capturePromise).rejects.toThrow(
-        'native capture: screen_share_poll_frame failed during startup: IPC bridge unavailable',
-      );
-      await vi.advanceTimersByTimeAsync(1);
-      await rejectionCheck;
-      expect(mockPublishTrack).not.toHaveBeenCalled();
-      expect(mockUnlisten).toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
+    const capturePromise = mod.startNativeCapture();
+    // Attach handler before advancing timers — the polling mock throws
+    // immediately (no async delay), so the promise rejects during the
+    // timer-advance microtask pump. Attaching first prevents an
+    // unhandled-rejection warning between creation and assertion.
+    const rejectionCheck = expect(capturePromise).rejects.toThrow(
+      'native capture: screen_share_poll_frame failed during startup: IPC bridge unavailable',
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    await rejectionCheck;
+    expect(mockPublishTrack).not.toHaveBeenCalled();
+    expect(mockUnlisten).toHaveBeenCalled();
   });
 
   describe('3b. Cleanup preservation (stopNativeCapture)', () => {
@@ -513,7 +576,7 @@ describe('Property 2: Preservation — Non-Race Paths Unchanged', () => {
             mockCanvasRemove.mockClear();
 
             const cbs = createMockCallbacks();
-            const mod = new LiveKitModule(cbs);
+            const mod = newModule(cbs);
             await driveToConnected(mod);
 
             const modAny = mod as any;
@@ -588,7 +651,7 @@ describe('Property 2: Preservation — Non-Race Paths Unchanged', () => {
             mockPublishTrack.mockClear();
 
             const cbs = createMockCallbacks();
-            const mod = new LiveKitModule(cbs);
+            const mod = newModule(cbs);
 
             if (testNullRoom) {
               // Room is null — should throw
@@ -642,68 +705,66 @@ describe('Property 2: Preservation — Non-Race Paths Unchanged', () => {
        */
 
       vi.useFakeTimers({ shouldAdvanceTime: false });
+      const signal = currentTestSignal;
 
-      try {
-        await fc.assert(
-          fc.asyncProperty(
-            fc.integer({ min: 0, max: 500 }), // stopDelay in ms
-            async (stopDelay) => {
-              // Reset mocks for each property run
-              pollSeq = 0;
-              pollReturnsFrames = false; // No frames — first-frame gate stays pending
-              mockPublishTrack.mockClear();
-              mockUnpublishTrack.mockClear();
-              mockCanvasRemove.mockClear();
-              (document.createElement as ReturnType<typeof vi.fn>).mockClear();
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 0, max: 500 }), // stopDelay in ms
+          async (stopDelay) => {
+            throwIfEnded(signal);
+            // Reset mocks for each property run
+            pollSeq = 0;
+            pollReturnsFrames = false; // No frames — first-frame gate stays pending
+            mockPublishTrack.mockClear();
+            mockUnpublishTrack.mockClear();
+            mockCanvasRemove.mockClear();
+            (document.createElement as ReturnType<typeof vi.fn>).mockClear();
 
-              // Ensure no MediaStreamTrackGenerator — use canvas fallback
-              delete (globalThis as Record<string, unknown>).MediaStreamTrackGenerator;
-              delete (globalThis as Record<string, unknown>).VideoFrame;
+            // Ensure no MediaStreamTrackGenerator — use canvas fallback
+            delete (globalThis as Record<string, unknown>).MediaStreamTrackGenerator;
+            delete (globalThis as Record<string, unknown>).VideoFrame;
 
-              const cbs = createMockCallbacks();
-              const mod = new LiveKitModule(cbs);
-              await driveToConnected(mod);
+            const cbs = createMockCallbacks();
+            const mod = newModule(cbs);
+            await driveToConnected(mod);
 
-              // Start capture — don't await; we'll call stop during the
-              // first-frame await. Attach a no-op catch immediately to
-              // prevent unhandled rejection warnings.
-              const capturePromise = mod.startNativeCapture().catch(() => {
-                // Expected — timeout error after stop during startup
-              });
+            // Start capture — don't await; we'll call stop during the
+            // first-frame await. Attach a no-op catch immediately to
+            // prevent unhandled rejection warnings.
+            const capturePromise = mod.startNativeCapture().catch(() => {
+              // Expected — timeout error after stop during startup
+            });
 
-              // Advance past the stopDelay, then call stopNativeCapture
-              if (stopDelay > 0) {
-                await vi.advanceTimersByTimeAsync(stopDelay);
-              }
+            // Advance past the stopDelay, then call stopNativeCapture
+            if (stopDelay > 0) {
+              await vi.advanceTimersByTimeAsync(stopDelay);
+            }
 
-              // Call stop — this nulls nativeCaptureUnlisten and clears poll interval
-              await mod.stopNativeCapture();
+            // Call stop — this nulls nativeCaptureUnlisten and clears poll interval
+            await mod.stopNativeCapture();
 
-              // Advance timers past the 5s first-frame timeout so the
-              // Promise.race rejects and startNativeCapture settles
-              await vi.advanceTimersByTimeAsync(6000);
+            // Advance timers past the 5s first-frame timeout so the
+            // Promise.race rejects and startNativeCapture settles
+            await vi.advanceTimersByTimeAsync(6000);
 
-              // Wait for capturePromise to settle
-              await capturePromise;
+            // Wait for capturePromise to settle
+            await capturePromise;
 
-              const modAny = mod as any;
+            const modAny = mod as any;
 
-              // ── Assertions ──
+            // ── Assertions ──
 
-              // 1. publishTrack was NOT called (publish never happened)
-              expect(mockPublishTrack).not.toHaveBeenCalled();
+            // 1. publishTrack was NOT called (publish never happened)
+            expect(mockPublishTrack).not.toHaveBeenCalled();
 
-              // 2. All references are null (clean state)
-              expect(modAny.nativeCaptureUnlisten).toBeNull();
-              expect(modAny.nativeCapturePublication).toBeNull();
-              expect(modAny.nativeCaptureCanvas).toBeNull();
-            },
-          ),
-          { numRuns: 20 },
-        );
-      } finally {
-        vi.useRealTimers();
-      }
+            // 2. All references are null (clean state)
+            expect(modAny.nativeCaptureUnlisten).toBeNull();
+            expect(modAny.nativeCapturePublication).toBeNull();
+            expect(modAny.nativeCaptureCanvas).toBeNull();
+          },
+        ),
+        { numRuns: 20 },
+      );
     });
   });
 });
