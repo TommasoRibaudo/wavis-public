@@ -12,8 +12,9 @@ node_modules/
 .vscode/launch.json
 .vscode/tasks.json
 
-# Lock files
-package-lock.json
+# Lock files. package-lock.json IS committed: CI and release builds run
+# `npm ci` against it, so a newly published malicious version of a dependency
+# can't reach a build without a reviewed lockfile change.
 yarn.lock
 bun.lockb
 
