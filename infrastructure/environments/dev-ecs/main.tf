@@ -61,6 +61,11 @@ locals {
 
   ssm_prefix = "/${local.project}/${local.env}"
 
+  # LiveKit signaling sits right after the backend port so one CloudFront-only
+  # firewall rule covers exactly the two (lightsail_box.tf). Must match
+  # `port` in deploy/livekit.prod.yaml.
+  livekit_signaling_port = 3001
+
   config = {
     REQUIRE_TLS                       = "false"
     TRUST_PROXY_HEADERS               = "true"
@@ -73,14 +78,14 @@ locals {
     SFU_JWT_ISSUER                    = "wavis-backend"
     SFU_TOKEN_TTL_SECS                = "600"
     REFRESH_TOKEN_TTL_DAYS            = "180"
-    GITHUB_BUG_REPORT_REPO            = "TommasoRibaudo/wavis-public"
+    GITHUB_BUG_REPORT_REPO            = "TommasoRibaudo/wavis-bug-reports" # private: reports carry user data
     BUG_REPORT_RATE_LIMIT_MAX         = "5"
     BUG_REPORT_RATE_LIMIT_WINDOW_SECS = "3600"
     LLM_RATE_LIMIT_MAX                = "5"
     LLM_RATE_LIMIT_WINDOW_SECS        = "86400"
     BUG_REPORT_LLM_MODEL              = "claude-sonnet-4-20250514"
     # Backend and LiveKit share the box's host network namespace.
-    LIVEKIT_HOST        = "ws://127.0.0.1:7880"
+    LIVEKIT_HOST        = "ws://127.0.0.1:${local.livekit_signaling_port}"
     LIVEKIT_PUBLIC_HOST = "wss://${aws_cloudfront_distribution.backend.domain_name}"
     # TURN configuration intentionally absent in dev-ecs.
     #

@@ -14,11 +14,11 @@ resource "aws_iam_role" "github_backend_deploy" {
       }
       Action = "sts:AssumeRoleWithWebIdentity"
       Condition = {
+        # Only the dev branch deploys. The repo is public: trusting `:*` let
+        # any pushed branch assume this role and reach the box over SSM.
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-        }
-        StringLike = {
-          "token.actions.githubusercontent.com:sub" = "repo:TommasoRibaudo/wavis-public:*"
+          "token.actions.githubusercontent.com:sub" = "repo:TommasoRibaudo/wavis-public:ref:refs/heads/dev"
         }
       }
     }]

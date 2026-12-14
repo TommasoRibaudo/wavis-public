@@ -97,6 +97,21 @@ resource "aws_s3_bucket_lifecycle_configuration" "single_box_backups" {
     expiration {
       days = 14
     }
+    # Versioning keeps an overwritten or deleted dump for this long.
+    noncurrent_version_expiration {
+      noncurrent_days = 14
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.single_box_backups]
+}
+
+# The box can PutObject but not DeleteObjectVersion, so a compromised box
+# cannot destroy existing dumps by overwriting them.
+resource "aws_s3_bucket_versioning" "single_box_backups" {
+  bucket = aws_s3_bucket.single_box_backups.id
+  versioning_configuration {
+    status = "Enabled"
   }
 }
 
@@ -142,6 +157,15 @@ locals {
       Effect   = "Allow"
       Action   = ["s3:PutObject", "s3:GetObject", "s3:ListBucket"]
       Resource = [aws_s3_bucket.single_box_backups.arn, "${aws_s3_bucket.single_box_backups.arn}/*"]
+    },
+    {
+      # AmazonSSMManagedInstanceCore (attached for the SSM agent) allows
+      # ssm:GetParameter(s) on every parameter in the account. Root on the box
+      # holds these credentials, so cap parameter access to /wavis/*.
+      Sid         = "DenyParametersOutsideWavis"
+      Effect      = "Deny"
+      Action      = ["ssm:GetParameter*", "ssm:PutParameter", "ssm:DeleteParameter*", "ssm:LabelParameterVersion"]
+      NotResource = "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/${local.project}/*"
     },
   ]
 }

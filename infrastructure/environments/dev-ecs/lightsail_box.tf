@@ -137,18 +137,19 @@ resource "aws_lightsail_instance_public_ports" "box" {
     cidr_list_aliases = ["lightsail-connect"]
   }
 
-  # Backend (3000) and LiveKit signaling (7880) from CloudFront only. One
-  # range rather than two rules because each CIDR counts against the
-  # firewall's 60 IPv4 sources and CloudFront has ~52. Postgres (5432) and
-  # Redis (6379) fall inside the range but listen on loopback only.
+  # Backend (3000) and LiveKit signaling (3001) from CloudFront only, and
+  # nothing else. One rule over two adjacent ports rather than two rules,
+  # because each CIDR counts against the firewall's 60 IPv4 sources and
+  # CloudFront has ~52.
   port_info {
     protocol  = "tcp"
     from_port = var.backend_container_port
-    to_port   = 7880
+    to_port   = local.livekit_signaling_port
     cidrs     = sort([for entry in data.aws_ec2_managed_prefix_list.cloudfront_origin.entries : entry.cidr])
   }
 
-  # LiveKit media and TURN.
+  # LiveKit media (ICE/TCP) and TURN/UDP. No TCP 3478: LiveKit's embedded
+  # TURN listens on UDP 3478 and, with tls_port 0, on nothing over TCP.
   port_info {
     protocol  = "tcp"
     from_port = 7881
@@ -158,13 +159,6 @@ resource "aws_lightsail_instance_public_ports" "box" {
 
   port_info {
     protocol  = "udp"
-    from_port = 3478
-    to_port   = 3478
-    cidrs     = ["0.0.0.0/0"]
-  }
-
-  port_info {
-    protocol  = "tcp"
     from_port = 3478
     to_port   = 3478
     cidrs     = ["0.0.0.0/0"]
@@ -186,8 +180,8 @@ resource "aws_lightsail_instance_public_ports" "box" {
 
   lifecycle {
     precondition {
-      condition     = var.backend_container_port < 7880
-      error_message = "The CloudFront-only rule spans backend_container_port..7880; it must be below 7880."
+      condition     = local.livekit_signaling_port == var.backend_container_port + 1
+      error_message = "The CloudFront-only rule spans backend_container_port..livekit_signaling_port; the two must be adjacent so it opens nothing else."
     }
   }
 }
