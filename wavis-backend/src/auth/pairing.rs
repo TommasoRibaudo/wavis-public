@@ -4,7 +4,7 @@
 //! account via a short-lived code approved by a trusted device.
 
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
 use sha2::Sha256;
 use sqlx::PgPool;
@@ -479,7 +479,7 @@ pub async fn sweep_expired_pairings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use proptest::prelude::*;
     use sha2::Sha256;
 

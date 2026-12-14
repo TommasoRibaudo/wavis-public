@@ -247,10 +247,9 @@ fn capture_window_screenshot_impl(window: tauri::Window) -> Result<Vec<u8>, Stri
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
 fn capture_window_screenshot_impl(window: tauri::Window) -> Result<Vec<u8>, String> {
-    use core_graphics::display::{
-        kCGWindowImageDefault, kCGWindowListOptionIncludingWindow, CGRect, CGWindowListCreateImage,
-    };
+    use core_graphics::display::{CGRect, CGWindowListCreateImage};
     use core_graphics::geometry::{CGPoint, CGSize};
+    use core_graphics::window::{kCGWindowImageDefault, kCGWindowListOptionIncludingWindow};
 
     // Get the NSWindow number from the Tauri window.
     // ns_window() returns *mut c_void on macOS.
