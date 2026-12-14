@@ -1,7 +1,14 @@
 import { useState, useEffect, useCallback, useRef, type MouseEvent } from 'react';
 
 import type { CapturedContext, BugReportPayload } from './bug-report';
-import { captureAllContext, isScreenshotTooLarge, submitBugReport } from './bug-report';
+import {
+  canSubmitBugReport,
+  captureAllContext,
+  isBugReportSignInRequired,
+  isScreenshotTooLarge,
+  SIGN_IN_TO_REPORT_MESSAGE,
+  submitBugReport,
+} from './bug-report';
 import { analyzeBugReport, generateIssueBody, buildOfflineIssueBody } from './llm-client';
 import type { LlmAnalysis, QaPair } from './llm-client';
 import ScreenshotRedactor from './ScreenshotRedactor';
@@ -16,7 +23,8 @@ type FlowStep =
   | 'preview'
   | 'submitting'
   | 'success'
-  | 'error';
+  | 'error'
+  | 'signin';
 
 interface OfflineFormData {
   category: string;
@@ -242,6 +250,13 @@ export default function BugReportFlow({ onClose, preScreenshot }: BugReportFlowP
     let cancelled = false;
 
     void (async () => {
+      // /bug-report* requires a session: say so up front rather than letting
+      // the user write a report that can only fail with a 401.
+      if (!(await canSubmitBugReport())) {
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (!cancelled) setStep('signin');
+        return;
+      }
       try {
         const captured = await captureAllContext(preScreenshot);
         // Cleanup below flips `cancelled` from a separate closure if `step`
@@ -348,6 +363,10 @@ export default function BugReportFlow({ onClose, preScreenshot }: BugReportFlowP
       });
       setCurrentAnswers(answers);
     } catch (err) {
+      if (isBugReportSignInRequired(err)) {
+        setStep('signin');
+        return;
+      }
       console.warn(
         LOG_PREFIX,
         'Server LLM analysis unavailable, falling back to offline mode:',
@@ -372,6 +391,10 @@ export default function BugReportFlow({ onClose, preScreenshot }: BugReportFlowP
           setIssueTitle(result.title);
           setIssueBody(result.body);
         } catch (err) {
+          if (isBugReportSignInRequired(err)) {
+            setStep('signin');
+            return;
+          }
           console.warn(LOG_PREFIX, 'Issue body generation failed, using offline format:', err);
           const body = buildOfflineIssueBody(description, context, rounds, category);
           setIssueTitle(truncateTitle(`Bug Report: ${description}`));
@@ -425,6 +448,10 @@ export default function BugReportFlow({ onClose, preScreenshot }: BugReportFlowP
         });
         setCurrentAnswers(newAnswers);
       } catch (err) {
+        if (isBugReportSignInRequired(err)) {
+          setStep('signin');
+          return;
+        }
         console.warn(LOG_PREFIX, 'Second LLM round failed:', err);
         // Proceed to preview with what we have
         await generatePreview(newRounds);
@@ -528,6 +555,10 @@ export default function BugReportFlow({ onClose, preScreenshot }: BugReportFlowP
       setIssueUrl(response.issue_url);
       setStep('success');
     } catch (err) {
+      if (isBugReportSignInRequired(err)) {
+        setStep('signin');
+        return;
+      }
       // Log full error details for debugging — the sanitized message alone is useless
       const isApiError = err && typeof err === 'object' && 'status' in err && 'kind' in err;
       if (isApiError) {
@@ -855,6 +886,24 @@ export default function BugReportFlow({ onClose, preScreenshot }: BugReportFlowP
         )}
 
         {/* Step: Error */}
+        {step === 'signin' && (
+          <div>
+            <p className="text-wavis-warn text-sm mb-3">{SIGN_IN_TO_REPORT_MESSAGE}</p>
+            <p className="text-sm text-wavis-text-secondary mb-3">
+              Bug reports are filed from your account. Sign in to Wavis, then open the bug report
+              again.
+            </p>
+            <div className="flex justify-end gap-3">
+              <button
+                className="border border-wavis-text-secondary text-wavis-text-secondary hover:bg-wavis-text-secondary hover:text-wavis-bg transition-colors px-4 py-1"
+                onClick={handleCancel}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        )}
+
         {step === 'error' && (
           <div>
             <p className="text-wavis-danger text-sm mb-3">✗ Submission failed</p>

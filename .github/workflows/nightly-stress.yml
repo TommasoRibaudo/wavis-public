@@ -47,7 +47,7 @@ jobs:
       DATABASE_URL: postgres://wavis:wavis@localhost:5432/wavis
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # Same as workspace-ci.yml: keeps the rust-cache key identical so this
       # job can restore the cache that Workspace CI saves on main pushes.
@@ -60,11 +60,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libglib2.0-dev libasound2-dev libva-dev
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@1.93.1
+        uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96 # 1.93.1
 
       # Restore-only: Workspace CI owns the save (same shared-key).
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-${{ runner.os }}
           save-if: 'false'
@@ -112,7 +112,7 @@ jobs:
       ALPHA_INVITE_CODE: NIGHTLYALPHA
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Remove Tauri GUI crate from workspace
         run: sed -i '/"clients\/wavis-gui\/src-tauri"/d' Cargo.toml
@@ -123,10 +123,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libglib2.0-dev libasound2-dev libva-dev postgresql-client
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@1.93.1
+        uses: dtolnay/rust-toolchain@b957b0ce2af4e5d12bd1b5f9c4201ec3b8b9da96 # 1.93.1
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-${{ runner.os }}
           save-if: 'false'

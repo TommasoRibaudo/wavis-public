@@ -227,6 +227,28 @@ pub fn get_shootout_env() -> Option<ShootoutEnvConfig> {
     })
 }
 
+/// The artifact dir must be the one the runner configured, and the cell id a
+/// plain file-name component, so a caller cannot steer the write elsewhere.
+fn validate_shootout_target(
+    configured_dir: &str,
+    artifact_dir: &str,
+    cell_id: &str,
+) -> Result<(), String> {
+    if configured_dir.is_empty() || artifact_dir != configured_dir {
+        return Err("shootout artifact dir does not match WAVIS_SHOOTOUT_ARTIFACT_DIR".to_string());
+    }
+    let cell_ok = !cell_id.is_empty()
+        && cell_id != "."
+        && cell_id != ".."
+        && cell_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !cell_ok {
+        return Err(format!("invalid shootout cell id: {cell_id:?}"));
+    }
+    Ok(())
+}
+
 /// Appends a `ShootoutSample` line to the per-cell JSONL artifact file for the
 /// W4 codec-policy shootout. Called by the GUI JavaScript during a shootout run
 /// (detected via `WAVIS_SHOOTOUT_ENABLED` env var). The runner reads the JSONL
@@ -248,6 +270,13 @@ pub fn write_shootout_sample(
     sample_kind: String,
     extra: Option<String>,
 ) -> Result<(), String> {
+    // This command appends to a file at a caller-chosen path, so it must not
+    // be reachable outside a shootout run: refuse unless the runner launched
+    // the app with WAVIS_SHOOTOUT_ENABLED=1, and only write inside the
+    // artifact directory the runner configured.
+    let env = get_shootout_env().ok_or_else(|| "shootout is not enabled".to_string())?;
+    validate_shootout_target(&env.artifact_dir, &artifact_dir, &cell_id)?;
+
     let (rss_mb, cpu_usage_percent) = {
         let mut sys = sys_state.0.lock().unwrap_or_else(|e| e.into_inner());
         sys.refresh_cpu_all();
@@ -280,4 +309,32 @@ pub fn write_shootout_sample(
         .open(&path)
         .map_err(|e| e.to_string())?;
     writeln!(file, "{line}").map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod shootout_target_tests {
+    use super::validate_shootout_target;
+
+    #[test]
+    fn accepts_configured_dir_and_plain_cell_id() {
+        assert!(
+            validate_shootout_target("/runs/r1", "/runs/r1", "vp9vp8-p2-detail-motion").is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_other_dirs_and_unset_config() {
+        assert!(validate_shootout_target("/runs/r1", "/etc", "cell").is_err());
+        assert!(validate_shootout_target("", "", "cell").is_err());
+    }
+
+    #[test]
+    fn rejects_path_like_cell_ids() {
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", "C:x"] {
+            assert!(
+                validate_shootout_target("/runs/r1", "/runs/r1", bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
 }
