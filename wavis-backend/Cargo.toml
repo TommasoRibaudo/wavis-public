@@ -43,17 +43,17 @@ livekit-api = { version = "0.4", features = ["native-tls"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 rand = "0.8"
-sha2 = "0.10"
+sha2 = "0.11"
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "migrate"] }
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 subtle = "2.6"
-sha1 = "0.10"
+sha1 = "0.11"
 ipnet = "2"
 argon2 = "0.5"
 aes-gcm = "0.10"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.13", features = ["json"] }
 zeroize = { version = "1", features = ["derive"] }
 dotenvy = "0.15"
 clap = { version = "4", features = ["derive"] }

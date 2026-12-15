@@ -123,7 +123,7 @@ psimple = { version = "2.0", package = "libpulse-simple-binding" }
 # ─── macOS-only dependencies ───────────────────────────────────────────────────
 [target.'cfg(target_os = "macos")'.dependencies]
 # CoreGraphics bindings — window screenshot capture via CGWindowListCreateImage.
-core-graphics = "0.24"
+core-graphics = "0.25"
 # CoreFoundation bindings — CFData for CGImage PNG export.
 core-foundation = "0.10"
 # Objective-C runtime — needed for windowNumber message send.
