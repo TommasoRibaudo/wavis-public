@@ -25,7 +25,7 @@ export default function FocusMainButton({ onClick }: FocusMainButtonProps) {
         e.stopPropagation();
         onClick();
       }}
-      className="px-1.5 flex items-center justify-center text-wavis-text-secondary hover:opacity-70 transition-opacity"
+      className="px-1.5 h-5 flex items-center justify-center text-wavis-text-secondary hover:opacity-70 transition-opacity"
       aria-label="Focus main window"
       title={`focus main window (${focusMain})`}
     >

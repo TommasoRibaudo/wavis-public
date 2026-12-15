@@ -515,15 +515,9 @@ export default function WatchAllPage() {
         ) : null}
       </div>
 
-      {/* Audio-only shares strip — below video grid, above bottom bar. Auto-hides with the bottom bar. */}
+      {/* Audio-only shares strip — below video grid, above bottom bar. Always visible (#167). */}
       {audioTiles.length > 0 && (
-        <div
-          className="shrink-0 border-t border-wavis-text-secondary/20 bg-wavis-panel divide-y divide-wavis-text-secondary/10 transition-opacity duration-700"
-          style={{
-            opacity: bottomBarActive ? 1 : 0,
-            pointerEvents: bottomBarActive ? 'auto' : 'none',
-          }}
-        >
+        <div className="shrink-0 border-t border-wavis-text-secondary/20 bg-wavis-panel divide-y divide-wavis-text-secondary/10">
           {audioTiles.map((tile) => (
             <AudioOnlyTile
               key={tile.participantId}

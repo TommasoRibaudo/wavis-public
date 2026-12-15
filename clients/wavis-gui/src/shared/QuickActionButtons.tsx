@@ -38,7 +38,7 @@ export default function QuickActionButtons({
           e.stopPropagation();
           onToggleMute();
         }}
-        className="px-1.5 flex items-center justify-center hover:opacity-70 transition-opacity"
+        className="px-1.5 h-5 flex items-center justify-center hover:opacity-70 transition-opacity"
         style={{ color: isMuted ? 'var(--wavis-danger)' : 'var(--wavis-text-secondary)' }}
         title={`${quickActionMuteTitle(isMuted)} (${hotkeys.mute})`}
         aria-label={quickActionMuteAriaLabel(isMuted)}
@@ -57,7 +57,7 @@ export default function QuickActionButtons({
           e.stopPropagation();
           onToggleDeafen();
         }}
-        className="px-1.5 flex items-center justify-center hover:opacity-70 transition-opacity"
+        className="px-1.5 h-5 flex items-center justify-center hover:opacity-70 transition-opacity"
         style={{ color: isDeafened ? 'var(--wavis-danger)' : 'var(--wavis-text-secondary)' }}
         title={isDeafened ? '/undeafen' : '/deafen'}
         aria-label={isDeafened ? 'Undeafen yourself' : 'Deafen yourself'}
