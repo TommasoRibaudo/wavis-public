@@ -643,7 +643,11 @@ export default function SharePicker(props: SharePickerProps) {
       >
         {enumResult === null ? (
           <div className="flex flex-col items-center justify-center h-full gap-3 text-wavis-text-secondary">
-            <span className="text-sm">Loading sources...</span>
+            <LoadingBars
+              label="Loading sources..."
+              ariaLabel="Loading sources"
+              className="inline-flex items-center gap-2 text-sm"
+            />
           </div>
         ) : isEmpty ? (
           <div className="flex flex-col items-center justify-center h-full gap-3 text-wavis-text-secondary">

@@ -162,7 +162,8 @@ describe('getCommands', () => {
     expect(cmds).toContain('/voice');
     expect(cmds).toContain('/invite');
     expect(cmds).toContain('/delete');
-    expect(cmds).toContain('/role');
+    // Roles are changed from each member row, not a top-level command (#189).
+    expect(cmds).not.toContain('/role');
     expect(cmds).not.toContain('/leave');
   });
 
