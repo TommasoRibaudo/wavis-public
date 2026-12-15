@@ -156,7 +156,7 @@ pub fn setup_taskbar_toolbar(app: &App) -> Result<(), Box<dyn std::error::Error>
         // ignorable error (`let _ =`), not a safety violation.
         unsafe {
             let _ = PostMessageW(
-                HWND(hwnd_raw as *mut _),
+                Some(HWND(hwnd_raw as *mut _)),
                 WM_TASKBAR_UPDATE,
                 WPARAM(0),
                 LPARAM(0),
