@@ -7,6 +7,7 @@
     "patch:livekit": "node ./scripts/apply-livekit-transceiver-reuse-fix.mjs",
     "verify:livekit-patch": "node ./scripts/verify-livekit-patch.mjs",
     "check:release-config": "node ./scripts/check-release-config.mjs",
+    "check:tauri-versions": "node ./scripts/check-tauri-versions.mjs",
     "gen:linux-matrix": "node ./scripts/gen-linux-matrix.mjs",
     "check:linux-matrix": "node ./scripts/gen-linux-matrix.mjs --check",
     "lint": "eslint src",

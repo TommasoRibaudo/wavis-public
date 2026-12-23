@@ -393,6 +393,11 @@ jobs:
         run: npm run check:release-config
         working-directory: clients/wavis-gui
 
+      # tauri build rejects mismatched versions, but only release builds run it.
+      - name: GUI Tauri version check
+        run: npm run check:tauri-versions
+        working-directory: clients/wavis-gui
+
       - name: GUI LiveKit patch verification
         run: npm run verify:livekit-patch
         working-directory: clients/wavis-gui
