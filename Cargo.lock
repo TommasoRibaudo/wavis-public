@@ -10059,7 +10059,7 @@ dependencies = [
 
 [[package]]
 name = "wavis-gui"
-version = "0.2.2"
+version = "0.2.7-linux.1"
 dependencies = [
  "ashpd",
  "base64 0.22.1",
