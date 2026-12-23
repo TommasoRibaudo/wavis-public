@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::CapturedFrame;
+use crate::frame_ops::FramePacer;
 
 /// Default maximum output width after resolution capping.
 const DEFAULT_MAX_WIDTH: u32 = 1920;
@@ -166,8 +167,8 @@ pub fn is_debug_capture_enabled() -> bool {
 /// Frame rate throttler that enforces a minimum interval between emitted frames.
 ///
 /// Thread-safe — designed to be called from capture callback threads.
-/// Uses timestamp-based throttling: tracks the last emitted frame time and
-/// skips frames that arrive too soon.
+/// Skips frames that arrive too soon; see [`FramePacer`] for how arrival jitter
+/// is tolerated.
 ///
 /// Supports runtime FPS changes via `set_fps()` — the new interval takes
 /// effect on the next `should_emit()` call without dropping frames.
@@ -175,7 +176,7 @@ pub struct FrameThrottler {
     /// Current minimum interval between frames, stored as nanoseconds in an
     /// atomic so `set_fps()` can update it without locking.
     min_interval_ns: AtomicU64,
-    last_frame: Mutex<Option<Instant>>,
+    pacer: Mutex<FramePacer>,
 }
 
 use std::sync::atomic::AtomicU64;
@@ -188,7 +189,7 @@ impl FrameThrottler {
         let fps = max_fps.max(1);
         Self {
             min_interval_ns: AtomicU64::new(1_000_000_000 / fps as u64),
-            last_frame: Mutex::new(None),
+            pacer: Mutex::new(FramePacer::default()),
         }
     }
 
@@ -202,28 +203,15 @@ impl FrameThrottler {
             .store(1_000_000_000 / fps as u64, Ordering::Relaxed);
     }
 
-    /// Returns `true` if enough time has passed since the last emitted frame,
-    /// and records the current instant as the last emission time.
+    /// Returns `true` if the frame arriving now is due, and records it.
     ///
     /// The first call always returns `true`.
     pub fn should_emit(&self) -> bool {
         let min_interval = Duration::from_nanos(self.min_interval_ns.load(Ordering::Relaxed));
-        let now = Instant::now();
-        let mut guard = self.last_frame.lock().unwrap();
-        match *guard {
-            None => {
-                *guard = Some(now);
-                true
-            }
-            Some(last) => {
-                if now.duration_since(last) >= min_interval {
-                    *guard = Some(now);
-                    true
-                } else {
-                    false
-                }
-            }
-        }
+        self.pacer
+            .lock()
+            .unwrap()
+            .should_emit(Instant::now(), min_interval)
     }
 }
 

@@ -199,6 +199,44 @@ struct HeartbeatFrame {
     height: u32,
 }
 
+/// Hands captured frames to the feed ("heartbeat") thread, keeping only the
+/// newest one.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct HeartbeatSlot {
+    /// Number of frames stored so far, and the newest one.
+    latest: Mutex<(u64, Option<HeartbeatFrame>)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(target_os = "linux")]
+impl HeartbeatSlot {
+    fn store(&self, frame: HeartbeatFrame) {
+        if let Ok(mut latest) = self.latest.lock() {
+            latest.0 += 1;
+            latest.1 = Some(frame);
+            self.changed.notify_one();
+        }
+    }
+
+    /// Wait up to `timeout` for a frame newer than `seen`, then return the
+    /// newest frame and its number, whether or not it is new.
+    fn wait_newer(&self, seen: u64, timeout: Duration) -> Option<(u64, HeartbeatFrame)> {
+        let guard = self.latest.lock().ok()?;
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |latest| latest.0 == seen)
+            .ok()?;
+        guard.1.clone().map(|frame| (guard.0, frame))
+    }
+}
+
+/// How long the captured picture may stay unchanged before it is sent again.
+/// Repeats keep outbound delivery alive on a static screen; they must stay
+/// rarer than captured frames or they crowd those out.
+#[cfg(target_os = "linux")]
+const HEARTBEAT_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
+
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct LatestRemoteScreenShareFrame {
@@ -606,33 +644,33 @@ fn handle_remote_screen_share_raw_stream(
     }
 }
 
+/// Encode a remote frame for the "watch all" MJPEG tiles.
+///
+/// Tiles are small, so frames are capped at 1080p, and the encoder is the
+/// system libjpeg-turbo (through GdkPixbuf): the pure-Rust encoder needs 50+ ms
+/// per 1080p frame, which held tiles below 20 fps.
 #[cfg(target_os = "linux")]
 fn encode_remote_frame_jpeg(
     frame: &LatestRemoteScreenShareFrame,
     jpeg_quality: u8,
 ) -> Result<Vec<u8>, String> {
-    use image::codecs::jpeg::JpegEncoder;
-    use std::io::Cursor;
+    use crate::frame_ops::{convert_scale, fit_within};
 
-    let pixel_count = (frame.width * frame.height) as usize;
-    let mut rgb_data = Vec::with_capacity(pixel_count * 3);
-    for rgba in frame.data.chunks_exact(4) {
-        rgb_data.push(rgba[0]);
-        rgb_data.push(rgba[1]);
-        rgb_data.push(rgba[2]);
-    }
-
-    let mut jpeg_buf = Cursor::new(Vec::with_capacity(256 * 1024));
-    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, jpeg_quality);
-    encoder
-        .encode(
-            &rgb_data,
-            frame.width,
-            frame.height,
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| format!("remote JPEG encode failed: {e}"))?;
-    Ok(jpeg_buf.into_inner())
+    let size = (frame.width as usize, frame.height as usize);
+    let (width, height) = fit_within(size.0, size.1, 1920, 1080);
+    let rgba = convert_scale(&frame.data, size, size.0 * 4, (width, height), false)
+        .ok_or_else(|| "remote frame has inconsistent dimensions".to_string())?;
+    gdk_pixbuf::Pixbuf::from_mut_slice(
+        rgba,
+        gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        width as i32,
+        height as i32,
+        width as i32 * 4,
+    )
+    .save_to_bufferv("jpeg", &[("quality", &jpeg_quality.to_string())])
+    .map_err(|e| format!("remote JPEG encode failed: {e}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -1557,9 +1595,7 @@ impl MediaState {
     fn start_native_screen_share_heartbeat(
         &self,
         conn_weak: std::sync::Weak<RealLiveKitConnection>,
-        latest_frame: Arc<Mutex<Option<HeartbeatFrame>>>,
-        last_capture_ms: Arc<AtomicU64>,
-        config: Arc<screen_capture::frame_processor::ScreenShareConfig>,
+        latest_frame: Arc<HeartbeatSlot>,
     ) {
         self.stop_native_screen_share_heartbeat();
         self.native_screen_share_heartbeat_active
@@ -1570,30 +1606,29 @@ impl MediaState {
         let handle = std::thread::Builder::new()
             .name("native-screen-share-heartbeat".into())
             .spawn(move || {
+                let mut seen = 0u64;
                 while active.load(Ordering::Relaxed) {
-                    let frame_interval_ms = (1000u64 / config.max_fps().max(1) as u64).max(1);
-                    std::thread::sleep(std::time::Duration::from_millis(frame_interval_ms));
+                    let next = latest_frame.wait_newer(seen, HEARTBEAT_REPEAT_INTERVAL);
                     if !active.load(Ordering::Relaxed) {
                         break;
                     }
-
-                    if last_capture_ms.load(Ordering::Relaxed) == 0 {
+                    let Some((seq, frame)) = next else {
                         continue;
-                    }
+                    };
+                    let is_new = seq != seen;
+                    seen = seq;
 
                     let Some(conn) = conn_weak.upgrade() else {
                         break;
-                    };
-                    let frame = latest_frame.lock().ok().and_then(|guard| guard.clone());
-                    let Some(frame) = frame else {
-                        continue;
                     };
 
                     if let Err(e) =
                         conn.feed_video_frame(frame.data.as_slice(), frame.width, frame.height)
                     {
                         log::warn!("{LOG} screen share heartbeat feed failed: {e}");
-                    } else {
+                    } else if is_new {
+                        // Repeats are not counted, so the reported fps is the
+                        // real capture rate.
                         metrics.record_frame(frame.width, frame.height);
                     }
                 }
@@ -2605,14 +2640,8 @@ fn screen_share_start_impl(state: State<'_, MediaState>, app: AppHandle) -> Resu
 
     let throttler = Arc::new(FrameThrottler::new(config.max_fps()));
     let frame_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let latest_frame = Arc::new(Mutex::new(None::<HeartbeatFrame>));
-    let last_capture_ms = Arc::new(AtomicU64::new(0));
-    state.start_native_screen_share_heartbeat(
-        conn_weak.clone(),
-        Arc::clone(&latest_frame),
-        Arc::clone(&last_capture_ms),
-        Arc::clone(&config),
-    );
+    let latest_frame = Arc::new(HeartbeatSlot::default());
+    state.start_native_screen_share_heartbeat(conn_weak.clone(), Arc::clone(&latest_frame));
 
     capture.on_frame(Box::new(move |frame| {
         let seq = frame_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -2637,18 +2666,6 @@ fn screen_share_start_impl(state: State<'_, MediaState>, app: AppHandle) -> Resu
 
         // Cap resolution to configured maximum.
         let capped = cap_resolution(frame, max_w, max_h);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        last_capture_ms.store(now_ms, Ordering::Relaxed);
-        if let Ok(mut latest) = latest_frame.lock() {
-            *latest = Some(HeartbeatFrame {
-                data: Arc::new(capped.data.clone()),
-                width: capped.width,
-                height: capped.height,
-            });
-        }
         crate::debug_eprintln!(
             "wavis: native-media: on_frame seq={} capped={}x{} bytes={}",
             seq,
@@ -2656,7 +2673,11 @@ fn screen_share_start_impl(state: State<'_, MediaState>, app: AppHandle) -> Resu
             capped.height,
             capped.data.len()
         );
-
+        latest_frame.store(HeartbeatFrame {
+            width: capped.width,
+            height: capped.height,
+            data: Arc::new(capped.data),
+        });
         crate::debug_eprintln!("wavis: native-media: on_frame seq={} cached frame", seq);
     }));
 
@@ -2769,14 +2790,8 @@ pub fn screen_share_start_source(
     drop(lk_guard);
 
     let throttler = Arc::new(FrameThrottler::new(config.max_fps()));
-    let latest_frame = Arc::new(Mutex::new(None::<HeartbeatFrame>));
-    let last_capture_ms = Arc::new(AtomicU64::new(0));
-    state.start_native_screen_share_heartbeat(
-        conn_weak.clone(),
-        Arc::clone(&latest_frame),
-        Arc::clone(&last_capture_ms),
-        Arc::clone(&config),
-    );
+    let latest_frame = Arc::new(HeartbeatSlot::default());
+    state.start_native_screen_share_heartbeat(conn_weak.clone(), Arc::clone(&latest_frame));
 
     capture.on_frame(Box::new(move |frame| {
         let max_w = config.max_width();
@@ -2788,18 +2803,11 @@ pub fn screen_share_start_source(
         }
 
         let capped = cap_resolution(frame, max_w, max_h);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        last_capture_ms.store(now_ms, Ordering::Relaxed);
-        if let Ok(mut latest) = latest_frame.lock() {
-            *latest = Some(HeartbeatFrame {
-                data: Arc::new(capped.data.clone()),
-                width: capped.width,
-                height: capped.height,
-            });
-        }
+        latest_frame.store(HeartbeatFrame {
+            width: capped.width,
+            height: capped.height,
+            data: Arc::new(capped.data),
+        });
     }));
 
     // Store the capture backend in MediaState so screen_share_stop can stop it.
@@ -4366,4 +4374,49 @@ mod windows_capture_routing_tests {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn screen_share_stop() -> Result<(), String> {
     Err("screen sharing via native capture is only available on Linux and Windows".to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod heartbeat_slot_tests {
+    use super::*;
+
+    fn frame(value: u8) -> HeartbeatFrame {
+        HeartbeatFrame {
+            data: Arc::new(vec![value]),
+            width: 1,
+            height: 1,
+        }
+    }
+
+    #[test]
+    fn returns_newest_frame_then_repeats_it_after_the_timeout() {
+        let slot = HeartbeatSlot::default();
+        let wait = Duration::from_millis(20);
+        assert!(slot.wait_newer(0, wait).is_none());
+
+        slot.store(frame(1));
+        slot.store(frame(2));
+        let (seq, newest) = slot.wait_newer(0, wait).unwrap();
+        assert_eq!((seq, newest.data[0]), (2, 2));
+
+        let started = std::time::Instant::now();
+        let (repeat, same) = slot.wait_newer(seq, wait).unwrap();
+        assert_eq!((repeat, same.data[0]), (2, 2));
+        assert!(started.elapsed() >= wait);
+    }
+
+    #[test]
+    fn a_new_frame_wakes_the_waiter_early() {
+        let slot = Arc::new(HeartbeatSlot::default());
+        let writer = Arc::clone(&slot);
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            writer.store(frame(7));
+        });
+        let (_, got) = slot.wait_newer(0, Duration::from_secs(10)).unwrap();
+        assert_eq!(got.data[0], 7);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        handle.join().unwrap();
+    }
 }

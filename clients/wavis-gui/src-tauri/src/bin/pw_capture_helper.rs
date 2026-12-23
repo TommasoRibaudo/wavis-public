@@ -2,8 +2,8 @@
 //! PipeWire/WebKitGTK conflicts in the main Tauri process.
 //!
 //! Protocol:
-//! - stdout: length-prefixed JPEG frames
-//!   `u32 LE width | u32 LE height | u32 LE jpeg_len | jpeg bytes`
+//! - stdout: length-prefixed raw RGBA frames
+//!   `u32 LE width | u32 LE height | u32 LE byte_len | rgba bytes`
 //! - stderr: human-readable log messages
 //! - stdin:  when closed → helper exits gracefully
 //! - exit 0: normal shutdown (stdin closed)
@@ -17,9 +17,13 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "../frame_ops.rs"]
+mod frame_ops;
+
+#[cfg(target_os = "linux")]
 use std::io::{Cursor, Write};
 #[cfg(target_os = "linux")]
-use std::os::fd::BorrowedFd;
+use std::os::fd::{BorrowedFd, FromRawFd};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
@@ -78,16 +82,9 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1080)
         .max(1);
-    // Parse optional JPEG quality from args (default 85).
-    let jpeg_quality: u8 = std::env::args()
-        .nth(4)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(85);
-
     eprintln!(
-        "pw_capture_helper: starting (requested_max_fps={requested_max_fps}, requested_max={}x{}, jpeg_quality={jpeg_quality})",
-        requested_max_width,
-        requested_max_height
+        "pw_capture_helper: starting (requested_max_fps={requested_max_fps}, requested_max={}x{})",
+        requested_max_width, requested_max_height
     );
 
     pw::init();
@@ -130,6 +127,10 @@ fn main() {
         }
     }
 
+    // Raw frames are several MB; a bigger pipe means fewer context switches.
+    // Best effort: a smaller pipe still works.
+    unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_SETPIPE_SZ, 1 << 20) };
+
     // Monitor stdin on a separate thread — when it closes, signal quit.
     let running = Arc::new(AtomicBool::new(true));
     let running_stdin = running.clone();
@@ -153,7 +154,6 @@ fn main() {
         portal,
         running,
         quit_rx,
-        jpeg_quality,
         requested_max_fps,
         requested_max_width,
         requested_max_height,
@@ -314,8 +314,8 @@ struct CaptureState {
     height: u32,
     /// Frame counter for periodic diagnostic logging.
     frame_count: u64,
-    /// Timestamp of the last frame we actually processed and emitted.
-    last_emit_at: Option<std::time::Instant>,
+    /// Limits processing to the requested frame rate.
+    pacer: frame_ops::FramePacer,
     /// GBM device for importing DMA-BUF buffers.
     gbm_device: Option<gbm::Device<std::fs::File>>,
 }
@@ -350,7 +350,7 @@ impl Default for CaptureState {
             width: 0,
             height: 0,
             frame_count: 0,
-            last_emit_at: None,
+            pacer: frame_ops::FramePacer::default(),
             gbm_device: gbm,
         }
     }
@@ -361,7 +361,6 @@ fn run_capture(
     portal: PortalSession,
     running: Arc<AtomicBool>,
     quit_rx: pw::channel::Receiver<()>,
-    jpeg_quality: u8,
     requested_max_fps: u32,
     requested_max_width: u32,
     requested_max_height: u32,
@@ -452,15 +451,31 @@ fn run_capture(
                 return;
             }
 
+            // Take the newest queued buffer and hand every other one straight
+            // back. Leaving buffers queued would starve the compositor and
+            // make the next frame we process a stale one.
+            let mut buffer_ptr = unsafe { stream.dequeue_raw_buffer() };
+            if buffer_ptr.is_null() {
+                return;
+            }
+            loop {
+                let newer = unsafe { stream.dequeue_raw_buffer() };
+                if newer.is_null() {
+                    break;
+                }
+                unsafe { stream.queue_raw_buffer(buffer_ptr) };
+                buffer_ptr = newer;
+            }
+
             let min_frame_interval =
                 std::time::Duration::from_nanos(1_000_000_000 / requested_max_fps.max(1) as u64);
-            let now = std::time::Instant::now();
-            if let Some(last_emit_at) = state.last_emit_at {
-                if now.duration_since(last_emit_at) < min_frame_interval {
-                    return;
-                }
+            if !state
+                .pacer
+                .should_emit(std::time::Instant::now(), min_frame_interval)
+            {
+                unsafe { stream.queue_raw_buffer(buffer_ptr) };
+                return;
             }
-            state.last_emit_at = Some(now);
             state.frame_count += 1;
 
             if state.frame_count <= 3 || state.frame_count.is_multiple_of(300) {
@@ -484,12 +499,13 @@ fn run_capture(
                 }
                 Some(other) => {
                     eprintln!("pw_capture_helper: unsupported format {:?}, skipping frame #{}", other, state.frame_count);
+                    unsafe { stream.queue_raw_buffer(buffer_ptr) };
                     return;
                 }
             };
             process_frame(
                 stream,
-                jpeg_quality,
+                buffer_ptr,
                 swap_rb,
                 state.frame_count,
                 state.width,
@@ -536,7 +552,7 @@ fn run_capture(
 #[cfg(target_os = "linux")]
 fn process_frame(
     stream: &pw::stream::Stream,
-    jpeg_quality: u8,
+    buffer_ptr: *mut pw::sys::pw_buffer,
     swap_rb: bool,
     frame_num: u64,
     nego_w: u32,
@@ -545,11 +561,6 @@ fn process_frame(
     requested_max_height: usize,
     gbm_device: &Option<gbm::Device<std::fs::File>>,
 ) {
-    let buffer_ptr = unsafe { stream.dequeue_raw_buffer() };
-    if buffer_ptr.is_null() {
-        return;
-    }
-
     let pw_buf = unsafe { &*buffer_ptr };
     let spa_buf = unsafe { &*pw_buf.buffer };
 
@@ -605,7 +616,15 @@ fn process_frame(
         );
     }
 
-    let rgb = if is_gpu_buffer {
+    // Convert to RGBA and shrink to the requested maximum in one pass.
+    let (out_w, out_h) = frame_ops::fit_within(
+        width,
+        height,
+        requested_max_width.max(1),
+        requested_max_height.max(1),
+    );
+
+    let rgba = if is_gpu_buffer {
         let Some(gbm) = gbm_device else {
             eprintln!("pw_capture_helper: frame #{frame_num}: DMA-BUF but no GBM device");
             unsafe { stream.queue_raw_buffer(buffer_ptr) };
@@ -671,45 +690,20 @@ fn process_frame(
                 }
             }
 
-            // Convert BGRA/RGBA → RGB for JPEG encoding.
-            let mut rgb = Vec::with_capacity(width * height * 3);
-            for row in 0..height {
-                let row_start = row * map_stride;
-                for col in 0..width {
-                    let px = row_start + col * bytes_per_pixel;
-                    if px + 3 > mapped_data.len() {
-                        break;
-                    }
-                    if swap_rb {
-                        rgb.push(mapped_data[px + 2]); // R
-                        rgb.push(mapped_data[px + 1]); // G
-                        rgb.push(mapped_data[px]); // B
-                    } else {
-                        rgb.push(mapped_data[px]); // R
-                        rgb.push(mapped_data[px + 1]); // G
-                        rgb.push(mapped_data[px + 2]); // B
-                    }
-                }
-            }
-
-            // Debug: dump first frame as PNG.
-            if frame_num == 1 {
-                if let Some(img) =
-                    image::RgbImage::from_raw(width as u32, height as u32, rgb.clone())
-                {
-                    let _ = img.save("/tmp/pw_debug_converted.png");
-                    eprintln!("pw_capture_helper: DEBUG wrote /tmp/pw_debug_converted.png");
-                }
-            }
-
-            rgb
+            frame_ops::convert_scale(
+                mapped_data,
+                (width, height),
+                map_stride,
+                (out_w, out_h),
+                swap_rb,
+            )
         });
 
         // Return PipeWire buffer after GBM map/unmap is done.
         unsafe { stream.queue_raw_buffer(buffer_ptr) };
 
         match result {
-            Ok(rgb) => rgb,
+            Ok(rgba) => rgba,
             Err(e) => {
                 if frame_num <= 3 {
                     eprintln!("pw_capture_helper: frame #{frame_num}: GBM map failed: {e}");
@@ -784,115 +778,46 @@ fn process_frame(
             }
         }
 
-        let mut rgb = Vec::with_capacity(width * height * 3);
-        for row in 0..height {
-            let row_start = row * actual_stride;
-            for col in 0..width {
-                let px = row_start + col * bytes_per_pixel;
-                if px + 3 > raw_slice.len() {
-                    break;
-                }
-                if swap_rb {
-                    rgb.push(raw_slice[px + 2]);
-                    rgb.push(raw_slice[px + 1]);
-                    rgb.push(raw_slice[px]);
-                } else {
-                    rgb.push(raw_slice[px]);
-                    rgb.push(raw_slice[px + 1]);
-                    rgb.push(raw_slice[px + 2]);
-                }
-            }
-        }
-
-        // Debug: dump first frame as PNG (SHM path).
-        if frame_num == 1 {
-            if let Some(img) = image::RgbImage::from_raw(width as u32, height as u32, rgb.clone()) {
-                let _ = img.save("/tmp/pw_debug_converted_shm.png");
-                eprintln!("pw_capture_helper: DEBUG wrote /tmp/pw_debug_converted_shm.png");
-            }
-        }
+        let rgba = frame_ops::convert_scale(
+            raw_slice,
+            (width, height),
+            actual_stride,
+            (out_w, out_h),
+            swap_rb,
+        );
 
         if needs_munmap {
             unsafe { libc::munmap(mmap_ptr, readable) };
         }
         unsafe { stream.queue_raw_buffer(buffer_ptr) };
-        rgb
+        rgba
     };
 
-    // Downscale to max 2560×1440 before JPEG encoding to reduce CPU and pipe bandwidth.
-    // Uses bilinear interpolation for readable text quality.
-    let max_w = requested_max_width.max(1);
-    let max_h = requested_max_height.max(1);
-    let (out_rgb, out_w, out_h) = if width > max_w || height > max_h {
-        let scale = f64::min(max_w as f64 / width as f64, max_h as f64 / height as f64);
-        let new_w = ((width as f64 * scale) as usize).max(1);
-        let new_h = ((height as f64 * scale) as usize).max(1);
-        let mut scaled = vec![0u8; new_w * new_h * 3];
-        for row in 0..new_h {
-            let src_yf = row as f64 / scale;
-            let sy0 = (src_yf as usize).min(height.saturating_sub(2));
-            let sy1 = sy0 + 1;
-            let fy = src_yf - sy0 as f64;
-            for col in 0..new_w {
-                let src_xf = col as f64 / scale;
-                let sx0 = (src_xf as usize).min(width.saturating_sub(2));
-                let sx1 = sx0 + 1;
-                let fx = src_xf - sx0 as f64;
-                let dst_idx = (row * new_w + col) * 3;
-                for c in 0..3 {
-                    let p00 = rgb[(sy0 * width + sx0) * 3 + c] as f64;
-                    let p10 = rgb[(sy0 * width + sx1) * 3 + c] as f64;
-                    let p01 = rgb[(sy1 * width + sx0) * 3 + c] as f64;
-                    let p11 = rgb[(sy1 * width + sx1) * 3 + c] as f64;
-                    let val = p00 * (1.0 - fx) * (1.0 - fy)
-                        + p10 * fx * (1.0 - fy)
-                        + p01 * (1.0 - fx) * fy
-                        + p11 * fx * fy;
-                    scaled[dst_idx + c] = val.clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        if frame_num <= 3 {
-            eprintln!(
-                "pw_capture_helper: frame #{frame_num}: downscaled {width}x{height} → {new_w}x{new_h} (bilinear)",
-            );
-        }
-        (scaled, new_w, new_h)
-    } else {
-        (rgb, width, height)
+    let Some(rgba) = rgba else {
+        eprintln!(
+            "pw_capture_helper: frame #{frame_num}: buffer too small for {width}x{height}, skipping"
+        );
+        return;
     };
 
-    // JPEG encode.
-    let mut jpeg_buf = Vec::with_capacity(out_w * out_h / 4);
-    {
-        let mut encoder =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, jpeg_quality);
-        if let Err(e) = encoder.encode(
-            &out_rgb,
-            out_w as u32,
-            out_h as u32,
-            image::ExtendedColorType::Rgb8,
-        ) {
-            eprintln!("pw_capture_helper: JPEG encode failed: {e}");
-            return;
-        }
-    }
-
-    // Write frame header + JPEG data to stdout.
+    // Write frame header + pixels to stdout.
     let w = out_w as u32;
     let h = out_h as u32;
-    let len = jpeg_buf.len() as u32;
+    let len = rgba.len() as u32;
 
     if frame_num <= 3 || frame_num.is_multiple_of(300) {
-        eprintln!("pw_capture_helper: frame #{frame_num}: sending {w}x{h} jpeg_len={len} bytes",);
+        eprintln!("pw_capture_helper: frame #{frame_num}: sending {w}x{h} len={len} bytes",);
     }
 
-    let mut stdout = std::io::stdout().lock();
-    let ok = stdout.write_all(&w.to_le_bytes()).is_ok()
-        && stdout.write_all(&h.to_le_bytes()).is_ok()
-        && stdout.write_all(&len.to_le_bytes()).is_ok()
-        && stdout.write_all(&jpeg_buf).is_ok()
-        && stdout.flush().is_ok();
+    let mut header = [0u8; 12];
+    header[0..4].copy_from_slice(&w.to_le_bytes());
+    header[4..8].copy_from_slice(&h.to_le_bytes());
+    header[8..12].copy_from_slice(&len.to_le_bytes());
+
+    // Bypass std's line-buffered stdout: it would scan every frame for newlines.
+    let mut stdout =
+        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(libc::STDOUT_FILENO) });
+    let ok = stdout.write_all(&header).is_ok() && stdout.write_all(&rgba).is_ok();
 
     if !ok {
         // Stdout closed (parent died) — exit.

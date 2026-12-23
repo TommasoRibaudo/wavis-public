@@ -5,6 +5,11 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)] // the pacing and fitting helpers are for the other users
+#[path = "../frame_ops.rs"]
+mod frame_ops;
+
+#[cfg(target_os = "linux")]
 use std::cell::RefCell;
 #[cfg(target_os = "linux")]
 use std::io::{Read, Write};
@@ -18,9 +23,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use gdk_pixbuf::{Colorspace, PixbufLoader};
+use gdk_pixbuf::PixbufLoader;
 #[cfg(target_os = "linux")]
-use gtk::glib::translate::ToGlibPtr;
+use gtk::cairo;
 #[cfg(target_os = "linux")]
 use gtk::prelude::*;
 
@@ -42,14 +47,14 @@ fn main() {
     window.set_default_size(960, 540);
     window.set_resizable(true);
 
-    let latest_pixbuf: Rc<RefCell<Option<gdk_pixbuf::Pixbuf>>> = Rc::new(RefCell::new(None));
+    let latest_frame: Rc<RefCell<Option<RgbaFrame>>> = Rc::new(RefCell::new(None));
     let drawing_area = gtk::DrawingArea::new();
     drawing_area.set_hexpand(true);
     drawing_area.set_vexpand(true);
     window.add(&drawing_area);
 
     {
-        let latest_pixbuf = Rc::clone(&latest_pixbuf);
+        let latest_frame = Rc::clone(&latest_frame);
         drawing_area.connect_draw(move |area, cr| {
             let allocation = area.allocation();
             let area_w = f64::from(allocation.width()).max(1.0);
@@ -58,31 +63,30 @@ fn main() {
             cr.set_source_rgb(0.11, 0.13, 0.16);
             let _ = cr.paint();
 
-            let Some(pixbuf) = latest_pixbuf.borrow().clone() else {
+            let latest_frame = latest_frame.borrow();
+            let Some(frame) = latest_frame.as_ref() else {
                 return false.into();
             };
-            let frame_w = f64::from(pixbuf.width()).max(1.0);
-            let frame_h = f64::from(pixbuf.height()).max(1.0);
+            let frame_w = f64::from(frame.width).max(1.0);
+            let frame_h = f64::from(frame.height).max(1.0);
             let scale = (area_w / frame_w).min(area_h / frame_h);
-            let draw_w = frame_w * scale;
-            let draw_h = frame_h * scale;
-            let x = (area_w - draw_w) / 2.0;
-            let y = (area_h - draw_h) / 2.0;
 
-            let _ = cr.save();
-            cr.translate(x, y);
-            cr.scale(scale, scale);
-            unsafe {
-                gdk::ffi::gdk_cairo_set_source_pixbuf(
-                    cr.to_glib_none().0,
-                    pixbuf.to_glib_none().0,
-                    0.0,
-                    0.0,
-                );
-            }
-            cr.rectangle(0.0, 0.0, frame_w, frame_h);
-            let _ = cr.fill();
-            let _ = cr.restore();
+            // Scale to exact device pixels ourselves so Cairo only has to copy:
+            // its own scaling takes up to 40 ms per 1440p frame.
+            let device_scale = f64::from(area.scale_factor());
+            let draw_w = ((frame_w * scale * device_scale).round() as usize).max(1);
+            let draw_h = ((frame_h * scale * device_scale).round() as usize).max(1);
+            let Some(surface) = frame.to_surface(draw_w, draw_h) else {
+                return false.into();
+            };
+            surface.set_device_scale(device_scale, device_scale);
+
+            // Whole device pixels, or Cairo would resample after all.
+            let offset = |area: f64, drawn: usize| {
+                ((area * device_scale - drawn as f64) / 2.0).floor() / device_scale
+            };
+            let _ = cr.set_source_surface(&surface, offset(area_w, draw_w), offset(area_h, draw_h));
+            let _ = cr.paint();
             false.into()
         });
     }
@@ -107,8 +111,8 @@ fn main() {
             latest = Some(bytes);
         }
         if let Some(frame) = latest {
-            if let Some(pixbuf) = frame.into_pixbuf() {
-                *latest_pixbuf.borrow_mut() = Some(pixbuf);
+            if let Some(frame) = frame.into_rgba() {
+                *latest_frame.borrow_mut() = Some(frame);
                 drawing_area.queue_draw();
             }
         }
@@ -131,29 +135,49 @@ enum ViewerFrameData {
     Rgba(Vec<u8>),
 }
 
+/// An RGBA frame; rows start `stride` bytes apart.
+#[cfg(target_os = "linux")]
+struct RgbaFrame {
+    width: u32,
+    height: u32,
+    stride: usize,
+    data: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl RgbaFrame {
+    /// Convert to a Cairo surface of `width`x`height` pixels.
+    fn to_surface(&self, width: usize, height: usize) -> Option<cairo::ImageSurface> {
+        // Cairo's RGB24 is B,G,R,x in memory on little-endian machines.
+        let bgrx = frame_ops::convert_scale(
+            &self.data,
+            (self.width as usize, self.height as usize),
+            self.stride,
+            (width, height),
+            true,
+        )?;
+        cairo::ImageSurface::create_for_data(
+            bgrx,
+            cairo::Format::Rgb24,
+            width as i32,
+            height as i32,
+            width as i32 * 4,
+        )
+        .ok()
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl ViewerFrame {
-    fn into_pixbuf(self) -> Option<gdk_pixbuf::Pixbuf> {
+    fn into_rgba(self) -> Option<RgbaFrame> {
         match self.data {
             ViewerFrameData::Jpeg(bytes) => decode_jpeg(&bytes),
-            ViewerFrameData::Rgba(bytes) => {
-                if self.width == 0 || self.height == 0 {
-                    return None;
-                }
-                let expected_len = self.width as usize * self.height as usize * 4;
-                if bytes.len() != expected_len {
-                    return None;
-                }
-                Some(gdk_pixbuf::Pixbuf::from_mut_slice(
-                    bytes,
-                    Colorspace::Rgb,
-                    true,
-                    8,
-                    self.width as i32,
-                    self.height as i32,
-                    self.width as i32 * 4,
-                ))
-            }
+            ViewerFrameData::Rgba(data) => Some(RgbaFrame {
+                width: self.width,
+                height: self.height,
+                stride: self.width as usize * 4,
+                data,
+            }),
         }
     }
 }
@@ -243,14 +267,19 @@ fn read_raw_frame(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Result<Viewer
         ));
     }
 
-    while buffer.len() < len {
-        read_more(stream, buffer)?;
-    }
+    // Read the rest straight into the frame instead of through `buffer`.
+    let mut data = vec![0u8; len];
+    let buffered = buffer.len().min(len);
+    data[..buffered].copy_from_slice(&buffer[..buffered]);
+    buffer.drain(..buffered);
+    stream
+        .read_exact(&mut data[buffered..])
+        .map_err(|e| format!("read failed: {e}"))?;
 
     Ok(ViewerFrame {
         width,
         height,
-        data: ViewerFrameData::Rgba(buffer.drain(..len).collect()),
+        data: ViewerFrameData::Rgba(data),
     })
 }
 
@@ -332,9 +361,15 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn decode_jpeg(bytes: &[u8]) -> Option<gdk_pixbuf::Pixbuf> {
+fn decode_jpeg(bytes: &[u8]) -> Option<RgbaFrame> {
     let loader = PixbufLoader::new();
     loader.write(bytes).ok()?;
     loader.close().ok()?;
-    loader.pixbuf()
+    let pixbuf = loader.pixbuf()?.add_alpha(false, 0, 0, 0).ok()?;
+    Some(RgbaFrame {
+        width: pixbuf.width() as u32,
+        height: pixbuf.height() as u32,
+        stride: pixbuf.rowstride() as usize,
+        data: pixbuf.read_pixel_bytes().to_vec(),
+    })
 }
