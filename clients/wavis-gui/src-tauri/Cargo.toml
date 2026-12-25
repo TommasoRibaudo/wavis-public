@@ -78,7 +78,8 @@ ashpd = "0.10"
 
 # PipeWire client bindings — frame reception from portal ScreenCast stream.
 # 0.8 is the latest release, reworked module hierarchy from 0.7.
-pipewire = "0.9"
+# v0_3_34: lets the capture helper drive the stream and trigger each capture.
+pipewire = { version = "0.9", features = ["v0_3_34"] }
 
 # libc — used by pw_capture_helper for stderr redirect to log file and mmap.
 libc = "0.2"

@@ -99,7 +99,15 @@ fn main() {
             std::process::exit(1);
         });
 
-    let portal = match rt.block_on(acquire_portal_session()) {
+    #[cfg(debug_assertions)]
+    let session = match test_session() {
+        Some(session) => Ok(session),
+        None => rt.block_on(acquire_portal_session()),
+    };
+    #[cfg(not(debug_assertions))]
+    let session = rt.block_on(acquire_portal_session());
+
+    let portal = match session {
         Ok(p) => p,
         Err(PortalError::UserCancelled) => {
             eprintln!("pw_capture_helper: user cancelled");
@@ -172,6 +180,16 @@ enum PortalError {
     Failed(String),
 }
 
+/// Debug builds only: capture an existing PipeWire node, given by id in
+/// `WAVIS_TEST_PW_NODE`, without going through the portal and its picker.
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn test_session() -> Option<PortalSession> {
+    let node_id = std::env::var("WAVIS_TEST_PW_NODE").ok()?.parse().ok()?;
+    let socket = std::path::Path::new(&std::env::var_os("XDG_RUNTIME_DIR")?).join("pipewire-0");
+    let pw_fd = std::os::unix::net::UnixStream::connect(socket).ok()?.into();
+    Some(PortalSession { node_id, pw_fd })
+}
+
 #[cfg(target_os = "linux")]
 async fn acquire_portal_session() -> Result<PortalSession, PortalError> {
     eprintln!("pw_capture_helper: connecting to ScreenCast portal");
@@ -236,13 +254,48 @@ async fn acquire_portal_session() -> Result<PortalSession, PortalError> {
     Ok(PortalSession { node_id, pw_fd })
 }
 
-/// Build a SPA format pod requesting BGRx (preferred), with BGRA/RGBx/RGBA
-/// as acceptable alternatives, and explicitly set modifier to LINEAR (0)
-/// to prevent DMA-BUF tiled format negotiation.
 #[cfg(target_os = "linux")]
-fn build_format_pod(requested_max_fps: u32) -> Vec<u8> {
-    let _ = requested_max_fps;
-    let format_obj = Value::Object(Object {
+const DRM_FORMAT_MOD_LINEAR: i64 = 0;
+
+/// Whether to ask for linear DMA-BUFs instead of shared memory.
+///
+/// To fill a shared memory buffer, COSMIC waits for the GPU and copies the
+/// frame on the thread that also drives the display, which delays the frames
+/// of whatever is on screen (games stutter). A DMA-BUF is filled by the GPU
+/// without that wait. We still read it with the CPU, which is only fast when
+/// it lives in system memory, so require every connected display to be on the
+/// integrated Intel GPU (always at PCI 00:02.0).
+#[cfg(target_os = "linux")]
+fn prefer_linear_dmabuf() -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("WAVIS_TEST_CAPTURE_SHM").is_some() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    let mut connected = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            std::fs::read_to_string(path.join("status")).is_ok_and(|s| s.trim() == "connected")
+        })
+        .peekable();
+    connected.peek().is_some()
+        && connected.all(|path| {
+            std::fs::canonicalize(path).is_ok_and(|p| {
+                p.components()
+                    .any(|part| part.as_os_str() == "0000:00:02.0")
+            })
+        })
+}
+
+/// Build a SPA format pod requesting BGRx (preferred), with BGRA/RGBx/RGBA
+/// as acceptable alternatives. With `linear_dmabuf` it only matches sources
+/// that can provide linear DMA-BUFs; without, it matches shared memory.
+#[cfg(target_os = "linux")]
+fn build_format_pod(linear_dmabuf: bool) -> Vec<u8> {
+    let mut format_obj = Object {
         type_: SpaTypes::ObjectParamFormat.as_raw(),
         id: ParamType::EnumFormat.as_raw(),
         properties: vec![
@@ -270,9 +323,24 @@ fn build_format_pod(requested_max_fps: u32) -> Vec<u8> {
                 ))),
             ),
         ],
-    });
+    };
+    if linear_dmabuf {
+        // Sources only offer DMA-BUFs to consumers that list modifiers. It has
+        // to stay an unfixated choice: the source picks and then fixates it.
+        format_obj.properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: pod::PropertyFlags::MANDATORY | pod::PropertyFlags::DONT_FIXATE,
+            value: Value::Choice(pod::ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum {
+                    default: DRM_FORMAT_MOD_LINEAR,
+                    alternatives: vec![DRM_FORMAT_MOD_LINEAR],
+                },
+            ))),
+        });
+    }
 
-    let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &format_obj)
+    let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(format_obj))
         .expect("failed to serialize format pod");
     cursor.into_inner()
 }
@@ -312,6 +380,8 @@ struct CaptureState {
     /// Negotiated frame dimensions (from param_changed).
     width: u32,
     height: u32,
+    /// Whether DMA-BUFs were negotiated as linear, i.e. directly readable.
+    linear: bool,
     /// Frame counter for periodic diagnostic logging.
     frame_count: u64,
     /// Limits processing to the requested frame rate.
@@ -349,6 +419,7 @@ impl Default for CaptureState {
             format: None,
             width: 0,
             height: 0,
+            linear: false,
             frame_count: 0,
             pacer: frame_ops::FramePacer::default(),
             gbm_device: gbm,
@@ -399,6 +470,8 @@ fn run_capture(
             *pw::keys::MEDIA_TYPE => "Video",
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::MEDIA_ROLE => "Screen",
+            // A source that sets its own pace must win over us as the driver.
+            *pw::keys::PRIORITY_DRIVER => "1",
         },
     )
     .unwrap_or_else(|e| {
@@ -429,8 +502,14 @@ fn run_capture(
                 Ok(_) => {
                     let fmt = info.format();
                     let size = info.size();
+                    let modifier = param
+                        .as_object()
+                        .ok()
+                        .and_then(|o| o.find_prop(Id(FormatProperties::VideoModifier.as_raw())))
+                        .map(|_| info.modifier());
+                    state.linear = modifier == Some(DRM_FORMAT_MOD_LINEAR as u64);
                     eprintln!(
-                        "pw_capture_helper: FORMAT NEGOTIATED: {:?} ({}x{}, framerate={}/{})",
+                        "pw_capture_helper: FORMAT NEGOTIATED: {:?} ({}x{}, framerate={}/{}, modifier={modifier:?})",
                         fmt,
                         size.width,
                         size.height,
@@ -469,9 +548,11 @@ fn run_capture(
 
             let min_frame_interval =
                 std::time::Duration::from_nanos(1_000_000_000 / requested_max_fps.max(1) as u64);
-            if !state
-                .pacer
-                .should_emit(std::time::Instant::now(), min_frame_interval)
+            // When we drive the stream, the timer below already sets the pace.
+            if !stream.is_driving()
+                && !state
+                    .pacer
+                    .should_emit(std::time::Instant::now(), min_frame_interval)
             {
                 unsafe { stream.queue_raw_buffer(buffer_ptr) };
                 return;
@@ -480,8 +561,10 @@ fn run_capture(
 
             if state.frame_count <= 3 || state.frame_count.is_multiple_of(300) {
                 eprintln!(
-                    "pw_capture_helper: process frame #{}, format={:?}",
-                    state.frame_count, state.format
+                    "pw_capture_helper: process frame #{}, format={:?}, driving={}",
+                    state.frame_count,
+                    state.format,
+                    stream.is_driving()
                 );
             }
 
@@ -510,6 +593,7 @@ fn run_capture(
                 state.frame_count,
                 state.width,
                 state.height,
+                state.linear,
                 requested_max_width as usize,
                 requested_max_height as usize,
                 &state.gbm_device,
@@ -518,8 +602,16 @@ fn run_capture(
         .register();
 
     // Build format parameters requesting BGRx/BGRA/RGBx/RGBA.
-    let format_bytes = build_format_pod(requested_max_fps);
-    let format_pod = Pod::from_bytes(&format_bytes).expect("failed to parse format pod");
+    // In order of preference.
+    let format_bytes: Vec<_> = prefer_linear_dmabuf()
+        .then(|| build_format_pod(true))
+        .into_iter()
+        .chain([build_format_pod(false)])
+        .collect();
+    let mut format_pods: Vec<_> = format_bytes
+        .iter()
+        .map(|bytes| Pod::from_bytes(bytes).expect("failed to parse format pod"))
+        .collect();
 
     // Build buffers param allowing SHM (MemPtr|MemFd) and DMA-BUF.
     let buffers_bytes = build_buffers_param_pod();
@@ -528,7 +620,10 @@ fn run_capture(
     // No ALLOC_BUFFERS, no buffers param: let PipeWire decide buffer allocation entirely.
     // MAP_BUFFERS: maps provided buffers into our address space.
     // On Hyprland this typically yields MemFd buffers which we mmap manually.
-    let flags = pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS;
+    // DRIVER: lets us trigger each capture (see the timer below).
+    let flags = pw::stream::StreamFlags::AUTOCONNECT
+        | pw::stream::StreamFlags::MAP_BUFFERS
+        | pw::stream::StreamFlags::DRIVER;
     eprintln!(
         "pw_capture_helper: connecting stream with MAP_BUFFERS only (compositor decides buffers)"
     );
@@ -536,17 +631,73 @@ fn run_capture(
         pw::spa::utils::Direction::Input,
         Some(portal.node_id),
         flags,
-        &mut [format_pod],
+        &mut format_pods,
     ) {
         eprintln!("pw_capture_helper: stream connect failed: {e}");
         std::process::exit(1);
     }
     eprintln!("pw_capture_helper: stream connected with format negotiation, entering main loop");
 
+    // COSMIC's portal has no clock of its own and otherwise copies the whole
+    // screen on every refresh, however few frames we use. That copy competes
+    // with games for the GPU, so ask for exactly the frames we need.
+    let stream_timer = stream.clone();
+    let capture_timer = mainloop.loop_().add_timer(move |_| {
+        if stream_timer.is_driving() {
+            // Fails while a cycle is still running; the next tick retries.
+            let _ = stream_timer.trigger_process();
+        }
+    });
+    let interval = std::time::Duration::from_nanos(1_000_000_000 / requested_max_fps as u64);
+    if let Err(e) = capture_timer
+        .update_timer(Some(interval), Some(interval))
+        .into_result()
+    {
+        eprintln!("pw_capture_helper: failed to start capture timer: {e}");
+        std::process::exit(1);
+    }
+
     mainloop.run();
 
     let _ = stream.disconnect();
     eprintln!("pw_capture_helper: exiting");
+}
+
+/// Map a linear DMA-BUF and pass its pixels to `read`. Returns `None` if it
+/// cannot be mapped.
+#[cfg(target_os = "linux")]
+fn read_linear_dmabuf<T>(
+    fd: i32,
+    offset: usize,
+    len: usize,
+    read: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    // _IOW('b', 0, struct dma_buf_sync { __u64 flags; })
+    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+    const SYNC_READ: u64 = 1;
+    const SYNC_END: u64 = 1 << 2;
+    let sync = |flags: u64| unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &flags) };
+
+    let map_len = offset.checked_add(len)?;
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    sync(SYNC_READ);
+    let pixels = unsafe { std::slice::from_raw_parts(ptr as *const u8, map_len) };
+    let result = read(&pixels[offset..]);
+    sync(SYNC_READ | SYNC_END);
+    unsafe { libc::munmap(ptr, map_len) };
+    Some(result)
 }
 
 #[cfg(target_os = "linux")]
@@ -557,6 +708,7 @@ fn process_frame(
     frame_num: u64,
     nego_w: u32,
     nego_h: u32,
+    linear: bool,
     requested_max_width: usize,
     requested_max_height: usize,
     gbm_device: &Option<gbm::Device<std::fs::File>>,
@@ -624,7 +776,23 @@ fn process_frame(
         requested_max_height.max(1),
     );
 
-    let rgba = if is_gpu_buffer {
+    let direct = if is_gpu_buffer && linear {
+        read_linear_dmabuf(
+            data_ref.fd as i32,
+            chunk.offset as usize,
+            stride * height,
+            |pixels| {
+                frame_ops::convert_scale(pixels, (width, height), stride, (out_w, out_h), swap_rb)
+            },
+        )
+    } else {
+        None
+    };
+
+    let rgba = if let Some(rgba) = direct {
+        unsafe { stream.queue_raw_buffer(buffer_ptr) };
+        rgba
+    } else if is_gpu_buffer {
         let Some(gbm) = gbm_device else {
             eprintln!("pw_capture_helper: frame #{frame_num}: DMA-BUF but no GBM device");
             unsafe { stream.queue_raw_buffer(buffer_ptr) };
