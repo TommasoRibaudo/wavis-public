@@ -2,8 +2,8 @@
 //!
 //! Spawns `pw_capture_helper` as a subprocess to avoid PipeWire/WebKitGTK
 //! conflicts in the main Tauri process. The helper runs the portal session
-//! (native source picker) and PipeWire capture loop, streaming JPEG-encoded
-//! frames back via stdout.
+//! (native source picker) and PipeWire capture loop, streaming raw RGBA
+//! frames (already scaled to the requested maximum) back via stdout.
 //!
 //! Portal availability is detected at runtime via D-Bus — no compile-time gating.
 //! When the portal is unavailable (e.g., Wayland compositor without
@@ -20,33 +20,35 @@ use super::{CaptureError, CapturedFrame, ScreenCapture};
 
 type FrameCallback = Arc<Mutex<Option<Box<dyn Fn(CapturedFrame) + Send + 'static>>>>;
 
-struct EncodedFrame {
+struct RawFrame {
     width: u32,
     height: u32,
-    jpeg_data: Vec<u8>,
+    rgba: Vec<u8>,
 }
 
-/// Maximum accepted JPEG payload size in a `pw_capture_helper` frame header —
-/// guards against a corrupted stream (desynced framing) causing an
-/// unbounded allocation.
-const MAX_JPEG_LEN: u32 = 50_000_000;
+/// Maximum accepted payload size in a `pw_capture_helper` frame header (an 8K
+/// RGBA frame) — guards against a corrupted stream (desynced framing) causing
+/// an unbounded allocation.
+const MAX_FRAME_LEN: u32 = 7680 * 4320 * 4;
 
 /// Decoded fields of the `pw_capture_helper` wire protocol's 12-byte frame
-/// header: `u32 LE width | u32 LE height | u32 LE jpeg_len` (see
+/// header: `u32 LE width | u32 LE height | u32 LE byte_len` (see
 /// `bin/pw_capture_helper.rs`, which writes this exact layout to stdout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FrameHeader {
     width: u32,
     height: u32,
-    jpeg_len: u32,
+    byte_len: u32,
 }
 
 impl FrameHeader {
-    /// A header is valid only if every dimension/length is non-zero and the
-    /// JPEG length is within the sanity ceiling. All-zero or oversized
-    /// values indicate a desynced stream, not a real frame.
+    /// A header is valid only if the length is exactly that of a non-empty
+    /// RGBA frame of these dimensions and within the sanity ceiling. Anything
+    /// else indicates a desynced stream, not a real frame.
     fn is_valid(&self) -> bool {
-        self.width != 0 && self.height != 0 && self.jpeg_len != 0 && self.jpeg_len <= MAX_JPEG_LEN
+        self.byte_len != 0
+            && self.byte_len <= MAX_FRAME_LEN
+            && u64::from(self.width) * u64::from(self.height) * 4 == u64::from(self.byte_len)
     }
 }
 
@@ -55,7 +57,7 @@ fn decode_frame_header(header: &[u8; 12]) -> FrameHeader {
     FrameHeader {
         width: u32::from_le_bytes([header[0], header[1], header[2], header[3]]),
         height: u32::from_le_bytes([header[4], header[5], header[6], header[7]]),
-        jpeg_len: u32::from_le_bytes([header[8], header[9], header[10], header[11]]),
+        byte_len: u32::from_le_bytes([header[8], header[9], header[10], header[11]]),
     }
 }
 
@@ -70,7 +72,7 @@ pub struct PipeWireCapture {
     requested_max_width: u32,
     requested_max_height: u32,
     requested_max_fps: u32,
-    pending_frames: Arc<(Mutex<VecDeque<EncodedFrame>>, Condvar)>,
+    pending_frames: Arc<(Mutex<VecDeque<RawFrame>>, Condvar)>,
     /// Handle to the frame reader thread.
     reader_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Handle to the frame processor thread.
@@ -217,14 +219,14 @@ impl PipeWireCapture {
         Ok(())
     }
 
-    /// Read length-prefixed JPEG frames from the helper's stdout and deliver
+    /// Read length-prefixed RGBA frames from the helper's stdout and deliver
     /// them via the registered frame callback.
     fn read_frames(
         mut stdout: std::process::ChildStdout,
         active: Arc<AtomicBool>,
-        pending_frames: Arc<(Mutex<VecDeque<EncodedFrame>>, Condvar)>,
+        pending_frames: Arc<(Mutex<VecDeque<RawFrame>>, Condvar)>,
     ) {
-        let mut header = [0u8; 12]; // width(4) + height(4) + jpeg_len(4)
+        let mut header = [0u8; 12]; // width(4) + height(4) + byte_len(4)
         let mut frame_count: u64 = 0;
 
         loop {
@@ -248,8 +250,8 @@ impl PipeWireCapture {
             // Sanity checks.
             if !parsed.is_valid() {
                 eprintln!(
-                    "wavis: pipewire_capture: frame #{frame_count}: invalid header: {}x{} jpeg_len={}",
-                    parsed.width, parsed.height, parsed.jpeg_len
+                    "wavis: pipewire_capture: frame #{frame_count}: invalid header: {}x{} byte_len={}",
+                    parsed.width, parsed.height, parsed.byte_len
                 );
                 active.store(false, Ordering::SeqCst);
                 break;
@@ -257,20 +259,20 @@ impl PipeWireCapture {
             let FrameHeader {
                 width,
                 height,
-                jpeg_len,
+                byte_len,
             } = parsed;
 
             if frame_count <= 3 || frame_count.is_multiple_of(300) {
                 eprintln!(
-                    "wavis: pipewire_capture: frame #{frame_count}: received {width}x{height} jpeg_len={jpeg_len}"
+                    "wavis: pipewire_capture: frame #{frame_count}: received {width}x{height} byte_len={byte_len}"
                 );
             }
 
-            // Read JPEG data.
-            let mut jpeg_data = vec![0u8; jpeg_len as usize];
-            if stdout.read_exact(&mut jpeg_data).is_err() {
+            // Read pixel data.
+            let mut rgba = vec![0u8; byte_len as usize];
+            if stdout.read_exact(&mut rgba).is_err() {
                 eprintln!(
-                    "wavis: pipewire_capture: frame #{frame_count}: failed to read JPEG data"
+                    "wavis: pipewire_capture: frame #{frame_count}: failed to read pixel data"
                 );
                 active.store(false, Ordering::SeqCst);
                 break;
@@ -279,12 +281,12 @@ impl PipeWireCapture {
             let (queue_lock, queue_cv) = &*pending_frames;
             if let Ok(mut queue) = queue_lock.lock() {
                 // Keep only the newest frame so helper stdout is drained even
-                // if downstream decode/feed work is slower than capture.
+                // if downstream feed work is slower than capture.
                 queue.clear();
-                queue.push_back(EncodedFrame {
+                queue.push_back(RawFrame {
                     width,
                     height,
-                    jpeg_data,
+                    rgba,
                 });
                 queue_cv.notify_one();
             }
@@ -295,13 +297,13 @@ impl PipeWireCapture {
 
     fn process_frames(
         active: Arc<AtomicBool>,
-        pending_frames: Arc<(Mutex<VecDeque<EncodedFrame>>, Condvar)>,
+        pending_frames: Arc<(Mutex<VecDeque<RawFrame>>, Condvar)>,
         frame_cb: FrameCallback,
     ) {
         let mut processed_count: u64 = 0;
 
         loop {
-            let encoded = {
+            let raw = {
                 let (queue_lock, queue_cv) = &*pending_frames;
                 let mut queue = match queue_lock.lock() {
                     Ok(guard) => guard,
@@ -322,31 +324,20 @@ impl PipeWireCapture {
                 queue.pop_front()
             };
 
-            let Some(encoded) = encoded else {
+            let Some(raw) = raw else {
                 continue;
             };
 
             processed_count += 1;
-            let rgba = match decode_jpeg_to_rgba(&encoded.jpeg_data, encoded.width, encoded.height)
-            {
-                Some(data) => data,
-                None => {
-                    eprintln!(
-                        "wavis: pipewire_capture: frame #{processed_count}: JPEG decode failed"
-                    );
-                    continue;
-                }
-            };
-
             let timestamp_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
 
             let frame = CapturedFrame {
-                width: encoded.width,
-                height: encoded.height,
-                data: rgba,
+                width: raw.width,
+                height: raw.height,
+                data: raw.rgba,
                 timestamp_ms,
             };
 
@@ -361,30 +352,6 @@ impl PipeWireCapture {
             "wavis: pipewire_capture: processor thread exiting (total frames: {processed_count})"
         );
     }
-}
-
-/// Decode JPEG bytes to RGBA pixel data.
-fn decode_jpeg_to_rgba(jpeg_data: &[u8], expected_w: u32, expected_h: u32) -> Option<Vec<u8>> {
-    use image::ImageReader;
-    use std::io::Cursor;
-
-    let reader = ImageReader::new(Cursor::new(jpeg_data))
-        .with_guessed_format()
-        .ok()?;
-    let img = reader.decode().ok()?;
-    let rgba_img = img.to_rgba8();
-
-    if rgba_img.width() != expected_w || rgba_img.height() != expected_h {
-        eprintln!(
-            "wavis: pipewire_capture: JPEG dimensions mismatch: expected {}x{}, got {}x{}",
-            expected_w,
-            expected_h,
-            rgba_img.width(),
-            rgba_img.height()
-        );
-    }
-
-    Some(rgba_img.into_raw())
 }
 
 impl ScreenCapture for PipeWireCapture {
@@ -498,7 +465,7 @@ impl ChildExt for Child {
 }
 
 // P2-7: pw_capture_helper wire protocol framing (see `bin/pw_capture_helper.rs`
-// header comment: `u32 LE width | u32 LE height | u32 LE jpeg_len | jpeg bytes`).
+// header comment: `u32 LE width | u32 LE height | u32 LE byte_len | rgba bytes`).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,55 +473,60 @@ mod tests {
     /// Encode a header exactly as `pw_capture_helper` does: three little-endian
     /// u32s written back to back (see bin/pw_capture_helper.rs ~line 891:
     /// `w.to_le_bytes()` then `h.to_le_bytes()` then `len.to_le_bytes()`).
-    fn encode_header(width: u32, height: u32, jpeg_len: u32) -> [u8; 12] {
+    fn encode_header(width: u32, height: u32, byte_len: u32) -> [u8; 12] {
         let mut buf = [0u8; 12];
         buf[0..4].copy_from_slice(&width.to_le_bytes());
         buf[4..8].copy_from_slice(&height.to_le_bytes());
-        buf[8..12].copy_from_slice(&jpeg_len.to_le_bytes());
+        buf[8..12].copy_from_slice(&byte_len.to_le_bytes());
         buf
     }
 
     #[test]
     fn decode_frame_header_round_trips_pw_capture_helper_encoding() {
-        let header_bytes = encode_header(1920, 1080, 123_456);
+        let header_bytes = encode_header(1920, 1080, 8_294_400);
         let decoded = decode_frame_header(&header_bytes);
         assert_eq!(
             decoded,
             FrameHeader {
                 width: 1920,
                 height: 1080,
-                jpeg_len: 123_456,
+                byte_len: 8_294_400,
             }
         );
     }
 
     #[test]
     fn frame_header_rejects_zero_width() {
-        assert!(!decode_frame_header(&encode_header(0, 1080, 1000)).is_valid());
+        assert!(!decode_frame_header(&encode_header(0, 1080, 0)).is_valid());
     }
 
     #[test]
     fn frame_header_rejects_zero_height() {
-        assert!(!decode_frame_header(&encode_header(1920, 0, 1000)).is_valid());
+        assert!(!decode_frame_header(&encode_header(1920, 0, 0)).is_valid());
     }
 
     #[test]
-    fn frame_header_rejects_zero_jpeg_len() {
+    fn frame_header_rejects_zero_byte_len() {
         assert!(!decode_frame_header(&encode_header(1920, 1080, 0)).is_valid());
     }
 
     #[test]
-    fn frame_header_rejects_jpeg_len_over_sanity_ceiling() {
-        assert!(!decode_frame_header(&encode_header(1920, 1080, MAX_JPEG_LEN + 1)).is_valid());
+    fn frame_header_rejects_byte_len_over_sanity_ceiling() {
+        assert!(!decode_frame_header(&encode_header(7680, 4321, 7680 * 4321 * 4)).is_valid());
     }
 
     #[test]
-    fn frame_header_accepts_jpeg_len_at_sanity_ceiling() {
-        assert!(decode_frame_header(&encode_header(1920, 1080, MAX_JPEG_LEN)).is_valid());
+    fn frame_header_rejects_len_not_matching_dimensions() {
+        assert!(!decode_frame_header(&encode_header(1920, 1080, 200_000)).is_valid());
+    }
+
+    #[test]
+    fn frame_header_accepts_byte_len_at_sanity_ceiling() {
+        assert!(decode_frame_header(&encode_header(7680, 4320, MAX_FRAME_LEN)).is_valid());
     }
 
     #[test]
     fn frame_header_accepts_typical_1080p_frame() {
-        assert!(decode_frame_header(&encode_header(1920, 1080, 200_000)).is_valid());
+        assert!(decode_frame_header(&encode_header(1920, 1080, 8_294_400)).is_valid());
     }
 }

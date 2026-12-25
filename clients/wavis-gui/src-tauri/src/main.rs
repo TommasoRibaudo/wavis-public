@@ -334,6 +334,7 @@ mod bug_report;
 mod crash_handler;
 mod debug_env;
 mod diagnostics;
+mod frame_ops;
 #[cfg(target_os = "windows")]
 mod native_mic;
 #[cfg(not(target_os = "windows"))]

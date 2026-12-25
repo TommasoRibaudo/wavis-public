@@ -331,7 +331,10 @@ mod tests {
 
             match result {
                 Err(CaptureError::CaptureStartFailed(msg)) => assert_eq!(msg, "boom"),
-                other => panic!("expected CaptureStartFailed(\"boom\"), got {other:?}"),
+                other => panic!(
+                    "expected CaptureStartFailed(\"boom\"), got {:?}",
+                    other.map(|_| ())
+                ),
             }
             assert!(
                 !x11_tried.load(Ordering::SeqCst),
@@ -378,7 +381,10 @@ mod tests {
 
             match result {
                 Err(CaptureError::NoBackendAvailable(msg)) => assert_eq!(msg, "no display"),
-                other => panic!("expected NoBackendAvailable(\"no display\"), got {other:?}"),
+                other => panic!(
+                    "expected NoBackendAvailable(\"no display\"), got {:?}",
+                    other.map(|_| ())
+                ),
             }
         }
 
@@ -411,7 +417,10 @@ mod tests {
                     assert!(msg.contains("xdg-desktop-portal"));
                     assert!(msg.contains("Wayland"));
                 }
-                other => panic!("expected a Wayland-specific NoBackendAvailable, got {other:?}"),
+                other => panic!(
+                    "expected a Wayland-specific NoBackendAvailable, got {:?}",
+                    other.map(|_| ())
+                ),
             }
         }
 
@@ -432,7 +441,10 @@ mod tests {
 
             match result {
                 Err(CaptureError::CaptureStartFailed(msg)) => assert_eq!(msg, "x11 boom"),
-                other => panic!("expected CaptureStartFailed(\"x11 boom\"), got {other:?}"),
+                other => panic!(
+                    "expected CaptureStartFailed(\"x11 boom\"), got {:?}",
+                    other.map(|_| ())
+                ),
             }
         }
     }

@@ -30,9 +30,10 @@ pub(super) struct VideoState {
     pub(super) published_camera_track: Arc<Mutex<Option<LocalVideoTrack>>>,
     /// Video source handle for feeding local camera RGBA frames.
     pub(super) camera_source: Arc<Mutex<Option<NativeVideoSource>>>,
-    /// Monotonic timestamp for locally fed video frames. The Rust LiveKit path
-    /// must advance timestamps itself; constant timestamps can stall outbound
-    /// screen-share delivery for repeated frames.
+    /// Last timestamp handed to a locally fed screen-share frame (see
+    /// [`next_frame_timestamp_us`]). The Rust LiveKit path must advance
+    /// timestamps itself; constant timestamps can stall outbound screen-share
+    /// delivery for repeated frames.
     pub(super) next_timestamp_us: Arc<AtomicI64>,
     /// Monotonic timestamp for locally fed camera frames.
     pub(super) next_camera_timestamp_us: Arc<AtomicI64>,
@@ -121,16 +122,11 @@ pub(super) async fn run_video_receiver_task(
         }
     });
 
+    // No receive-side rate cap: NativeVideoStream's default queue is bounded
+    // (drop-oldest), the watch channel above keeps only the newest frame, and
+    // the Linux viewer (media.rs) reads only the latest frame per identity. A
+    // fixed cap here previously held native-Linux viewers to ~10 fps.
     let mut frames_received: u64 = 0;
-    #[cfg(target_os = "linux")]
-    let mut frames_dropped: u64 = 0;
-    #[cfg(not(target_os = "linux"))]
-    let frames_dropped: u64 = 0;
-
-    #[cfg(target_os = "linux")]
-    let mut last_frame_emit: Option<std::time::Instant> = None;
-    #[cfg(target_os = "linux")]
-    const MIN_REMOTE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
     while let Some(frame) = stream.next().await {
         if closing.load(std::sync::atomic::Ordering::SeqCst) {
@@ -138,18 +134,6 @@ pub(super) async fn run_video_receiver_task(
         }
 
         frames_received += 1;
-
-        #[cfg(target_os = "linux")]
-        {
-            let now = std::time::Instant::now();
-            if let Some(last) = last_frame_emit {
-                if now.duration_since(last) < MIN_REMOTE_FRAME_INTERVAL {
-                    frames_dropped += 1;
-                    continue;
-                }
-            }
-            last_frame_emit = Some(now);
-        }
 
         let buffer = frame.buffer.as_ref();
         let width = buffer.width();
@@ -177,14 +161,14 @@ pub(super) async fn run_video_receiver_task(
 
         if frames_received.is_multiple_of(150) {
             log::info!(
-                "livekit_video: participant={participant_id} frames_received={frames_received} frames_dropped={frames_dropped}"
+                "livekit_video: participant={participant_id} frames_received={frames_received}"
             );
         }
     }
 
     emit_task.abort();
     log::info!(
-        "livekit_video: video stream ended for {participant_id}, total frames={frames_received} dropped={frames_dropped}"
+        "livekit_video: video stream ended for {participant_id}, total frames={frames_received}"
     );
 
     // Fire track-ended callback when the stream ends.
@@ -267,6 +251,24 @@ fn probe_vaapi_h264_available() -> bool {
             _ => false,
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Frame timestamps
+// ---------------------------------------------------------------------------
+
+/// Timestamp for the next locally fed screen-share frame: wall-clock
+/// microseconds, so the encoder sees the real feed cadence instead of a fixed
+/// 30 fps step, but always strictly above the previous one (stored in `last`).
+/// Strictly increasing matters: the heartbeat re-feeds the cached frame while
+/// the screen is static, and repeated frames with constant timestamps stalled
+/// outbound delivery. The `max` also absorbs wall-clock steps backwards.
+pub(super) fn next_frame_timestamp_us(last: &AtomicI64, now_us: i64) -> i64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let prev = last
+        .fetch_update(Relaxed, Relaxed, |prev| Some(now_us.max(prev + 1)))
+        .unwrap_or_else(|prev| prev);
+    now_us.max(prev + 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -525,5 +527,22 @@ mod tests {
         assert!(u_data.len() >= stride_u as usize * (height as usize).div_ceil(2));
         assert!(v_data.len() >= stride_v as usize * (height as usize).div_ceil(2));
         assert_chroma_is_neutralish(u_data[0], v_data[0], 1);
+    }
+
+    #[test]
+    fn test_frame_timestamp_follows_wall_clock() {
+        let last = AtomicI64::new(1);
+        assert_eq!(next_frame_timestamp_us(&last, 1_000_000), 1_000_000);
+        // 60 fps feed → ~16.7 ms steps, not a fixed 33.3 ms step.
+        assert_eq!(next_frame_timestamp_us(&last, 1_016_667), 1_016_667);
+    }
+
+    #[test]
+    fn test_frame_timestamp_strictly_increases_when_clock_stalls_or_steps_back() {
+        let last = AtomicI64::new(1);
+        let a = next_frame_timestamp_us(&last, 5_000_000);
+        let b = next_frame_timestamp_us(&last, 5_000_000);
+        let c = next_frame_timestamp_us(&last, 4_000_000);
+        assert!(a < b && b < c, "{a} {b} {c}");
     }
 }

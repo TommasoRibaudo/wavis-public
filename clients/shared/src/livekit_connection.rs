@@ -11,7 +11,7 @@
 #![allow(clippy::duplicated_attributes)]
 #![cfg(feature = "livekit")]
 
-use super::livekit_video::{detect_preferred_video_codec, rgba_to_i420};
+use super::livekit_video::{detect_preferred_video_codec, next_frame_timestamp_us, rgba_to_i420};
 use crate::audio::AudioTrack;
 #[cfg(feature = "real-backends")]
 use crate::audio_network_monitor::NetworkMonitorHandle;
@@ -998,8 +998,9 @@ impl LiveKitConnection for RealLiveKitConnection {
             source: TrackSource::Screenshare,
             video_codec,
             video_encoding: Some(livekit::options::VideoEncoding {
-                max_bitrate: 3_000_000, // 3 Mbps for crisp screen content
-                max_framerate: 30.0,
+                // Matches the Windows/macOS JS share path (livekit-media.ts).
+                max_bitrate: 8_000_000,
+                max_framerate: 60.0,
             }),
             simulcast: false, // no need for simulcast on screen share
             ..Default::default()
@@ -1036,7 +1037,6 @@ impl LiveKitConnection for RealLiveKitConnection {
 
     fn feed_video_frame(&self, data: &[u8], width: u32, height: u32) -> Result<(), RoomError> {
         use livekit::webrtc::video_frame::{VideoFrame, VideoRotation};
-        use std::sync::atomic::Ordering::Relaxed;
 
         let source_guard = self.video.video_source.lock().unwrap();
         let source = source_guard.as_ref().ok_or_else(|| {
@@ -1056,7 +1056,10 @@ impl LiveKitConnection for RealLiveKitConnection {
 
         // Convert RGBA → I420 (YUV 4:2:0) for the LiveKit SDK.
         let i420 = rgba_to_i420(data, width, height);
-        let timestamp_us = self.video.next_timestamp_us.fetch_add(33_333, Relaxed);
+        let now_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as i64);
+        let timestamp_us = next_frame_timestamp_us(&self.video.next_timestamp_us, now_us);
 
         let frame = VideoFrame {
             rotation: VideoRotation::VideoRotation0,
