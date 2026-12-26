@@ -533,7 +533,8 @@ fn activate_process_loopback_with_mode(
     #[cfg(target_pointer_width = "32")]
     raw_pv[12..16].copy_from_slice(&ptr_bytes);
 
-    let pv_ptr = raw_pv.as_ptr() as *const windows::core::PROPVARIANT;
+    let pv_ptr =
+        raw_pv.as_ptr() as *const windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 
     #[allow(clippy::arc_with_non_send_sync)]
     let completion_state = CompletionState {

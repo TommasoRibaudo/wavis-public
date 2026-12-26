@@ -4,7 +4,7 @@
 //! hashes computed with a dedicated server-side pepper.
 
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use sqlx::{PgPool, Postgres, Transaction};

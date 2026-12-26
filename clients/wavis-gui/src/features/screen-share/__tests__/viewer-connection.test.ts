@@ -136,6 +136,17 @@ class MockMediaStream {
 }
 vi.stubGlobal('MediaStream', MockMediaStream);
 
+/** Minimal document: ViewerRoomConnection listens for visibilitychange. */
+class MockDocument extends EventTarget {
+  visibilityState: DocumentVisibilityState = 'visible';
+  setVisibility(state: DocumentVisibilityState): void {
+    this.visibilityState = state;
+    this.dispatchEvent(new Event('visibilitychange'));
+  }
+}
+const mockDocument = new MockDocument();
+vi.stubGlobal('document', mockDocument);
+
 describe('computeViewerBackoffMs', () => {
   it('starts at 1s and doubles per attempt', () => {
     expect(computeViewerBackoffMs(0)).toBe(1000);
@@ -416,5 +427,59 @@ describe('ViewerRoomConnection onConnected', () => {
     await tick();
 
     expect(onConnected).not.toHaveBeenCalled();
+  });
+});
+
+/* ─── Hidden-window pause ─────────────────────────────────────────
+ * A minimized viewer window must not pull video: the publication stays
+ * subscribed (so restoring is instant) but forwarding is disabled. */
+
+describe('ViewerRoomConnection hidden-window pause', () => {
+  beforeEach(() => {
+    roomState.current = null;
+    mockDocument.visibilityState = 'visible';
+  });
+
+  async function watchAlice() {
+    const conn = new ViewerRoomConnection({ windowLabel: 'screen-share-alice' });
+    conn.watch('alice', () => {});
+    await tick();
+    await tick();
+    const room = roomState.current as TestRoom;
+    const pub = createMockPublication();
+    room.remoteParticipants.set('alice', createMockParticipant('alice', pub));
+    room.emit(RoomEvent.ParticipantConnected, { identity: 'alice' });
+    return { conn, pub };
+  }
+
+  it('disables forwarding while hidden and re-enables on restore, without unsubscribing', async () => {
+    const { conn, pub } = await watchAlice();
+    expect(pub.setEnabled).toHaveBeenLastCalledWith(true);
+    pub.setSubscribed.mockClear();
+
+    mockDocument.setVisibility('hidden');
+    expect(pub.setEnabled).toHaveBeenLastCalledWith(false);
+
+    mockDocument.setVisibility('visible');
+    expect(pub.setEnabled).toHaveBeenLastCalledWith(true);
+    expect(pub.setSubscribed).not.toHaveBeenCalledWith(false);
+
+    conn.dispose();
+  });
+
+  it('pins a publication that appears while hidden as disabled', async () => {
+    mockDocument.visibilityState = 'hidden';
+    const { conn, pub } = await watchAlice();
+    expect(pub.setSubscribed).toHaveBeenCalledWith(true);
+    expect(pub.setEnabled).toHaveBeenLastCalledWith(false);
+    conn.dispose();
+  });
+
+  it('stops reacting to visibility after dispose()', async () => {
+    const { conn, pub } = await watchAlice();
+    conn.dispose();
+    pub.setEnabled.mockClear();
+    mockDocument.setVisibility('hidden');
+    expect(pub.setEnabled).not.toHaveBeenCalled();
   });
 });

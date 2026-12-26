@@ -40,6 +40,8 @@ pub struct MockSfuConfig {
     pub add_participant_result: Result<(), String>,
     pub remove_participant_result: Result<(), String>,
     pub destroy_room_result: Result<(), String>,
+    /// Identities reported as connected to the room.
+    pub list_participants_result: Result<Vec<String>, String>,
     pub forward_offer_answer: String,
     pub poll_ice_candidates: Vec<IceCandidate>,
 }
@@ -52,6 +54,7 @@ impl Default for MockSfuConfig {
             add_participant_result: Ok(()),
             remove_participant_result: Ok(()),
             destroy_room_result: Ok(()),
+            list_participants_result: Ok(vec![]),
             forward_offer_answer: "mock-answer-sdp".to_string(),
             poll_ice_candidates: vec![],
         }
@@ -87,6 +90,10 @@ impl MockSfuBridge {
 
     pub fn set_health(&self, result: Result<SfuHealth, String>) {
         self.config.lock().unwrap().health_result = result;
+    }
+
+    pub fn set_connected_participants(&self, result: Result<Vec<String>, String>) {
+        self.config.lock().unwrap().list_participants_result = result;
     }
 
     pub fn set_poll_ice_candidates(&self, candidates: Vec<IceCandidate>) {
@@ -162,6 +169,17 @@ impl SfuRoomManager for MockSfuBridge {
             Ok(()) => Ok(()),
             Err(e) => Err(SfuError::ParticipantError(e.clone())),
         }
+    }
+
+    async fn list_participant_identities(
+        &self,
+        _handle: &SfuRoomHandle,
+    ) -> Result<Vec<String>, SfuError> {
+        let config = self.config.lock().unwrap();
+        config
+            .list_participants_result
+            .clone()
+            .map_err(SfuError::Unavailable)
     }
 
     async fn health_check(&self) -> Result<SfuHealth, SfuError> {

@@ -90,7 +90,7 @@ export function sortMembers(members: ChannelMember[]): ChannelMember[] {
 export function getCommands(role: ChannelRole): string[] {
   switch (role) {
     case 'owner':
-      return ['/voice', '/invite', '/revoke', '/ban', '/unban', '/role', '/delete', '/back'];
+      return ['/voice', '/invite', '/revoke', '/ban', '/unban', '/delete', '/back'];
     case 'admin':
       return ['/voice', '/invite', '/revoke', '/ban', '/unban', '/leave', '/back'];
     case 'member':

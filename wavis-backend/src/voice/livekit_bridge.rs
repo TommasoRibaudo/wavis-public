@@ -91,6 +91,17 @@ impl SfuRoomManager for LiveKitSfuBridge {
             .map_err(|e| SfuError::ParticipantError(e.to_string()))
     }
 
+    async fn list_participant_identities(
+        &self,
+        handle: &SfuRoomHandle,
+    ) -> Result<Vec<String>, SfuError> {
+        self.room_client
+            .list_participants(&handle.0)
+            .await
+            .map(|participants| participants.into_iter().map(|p| p.identity).collect())
+            .map_err(|e| SfuError::Unavailable(e.to_string()))
+    }
+
     /// Probe LiveKit connectivity by listing rooms.
     async fn health_check(&self) -> Result<SfuHealth, SfuError> {
         match self.room_client.list_rooms(vec![]).await {

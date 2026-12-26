@@ -610,9 +610,9 @@ export default function ChannelDetail({
   const [voice, setVoice] = useState<VoiceStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activePanel, setActivePanel] = useState<
-    'none' | 'invite' | 'revoke' | 'ban' | 'unban' | 'role'
-  >('none');
+  const [activePanel, setActivePanel] = useState<'none' | 'invite' | 'revoke' | 'ban' | 'unban'>(
+    'none',
+  );
   const [confirmAction, setConfirmAction] = useState<'none' | 'delete' | 'leave'>('none');
   const [submitting, setSubmitting] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -769,7 +769,7 @@ export default function ChannelDetail({
   );
 
   /* ── Panel toggle ── */
-  const togglePanel = useCallback((panel: 'invite' | 'revoke' | 'ban' | 'unban' | 'role') => {
+  const togglePanel = useCallback((panel: 'invite' | 'revoke' | 'ban' | 'unban') => {
     setActivePanel((prev) => (prev === panel ? 'none' : panel));
     setRoleTarget(null);
     setMutationError(null);
@@ -852,9 +852,6 @@ export default function ChannelDetail({
           break;
         case '/unban':
           togglePanel('unban');
-          break;
-        case '/role':
-          togglePanel('role');
           break;
         case '/delete':
           setConfirmAction('delete');

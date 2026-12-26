@@ -71,14 +71,14 @@ struct GdiResources {
 unsafe fn alloc_gdi_resources(w: u32, h: u32) -> Option<GdiResources> {
     // GetDC(NULL) returns the screen DC — needed so CreateCompatibleBitmap
     // produces a color (not monochrome) bitmap matching the display format.
-    let screen_dc = GetDC(HWND(std::ptr::null_mut()));
+    let screen_dc = GetDC(None);
     if screen_dc.0.is_null() {
         log::error!("{LOG} GetDC(NULL) failed");
         return None;
     }
-    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mem_dc = CreateCompatibleDC(Some(screen_dc));
     let bitmap = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
-    ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+    ReleaseDC(None, screen_dc);
 
     if mem_dc.0.is_null() {
         log::error!("{LOG} CreateCompatibleDC failed");
@@ -124,7 +124,7 @@ unsafe fn composite_cursor(mem_dc: HDC, hwnd: HWND) {
     let _ = ClientToScreen(hwnd, &mut origin);
 
     let mut info: ICONINFO = mem::zeroed();
-    if GetIconInfo(ci.hCursor, &mut info).is_err() {
+    if GetIconInfo(ci.hCursor.into(), &mut info).is_err() {
         return;
     }
     // Free owned bitmaps immediately — we only need the hotspot coordinates.
@@ -294,7 +294,7 @@ fn capture_loop(
                     composite_cursor(resources.mem_dc, *hwnd);
                 }
                 SendCaptureTarget::Monitor(_) => {
-                    let screen_dc = GetDC(HWND::default());
+                    let screen_dc = GetDC(None);
                     if !screen_dc.is_invalid() {
                         let _ = BitBlt(
                             resources.mem_dc,
@@ -302,12 +302,12 @@ fn capture_loop(
                             0,
                             w as i32,
                             h as i32,
-                            screen_dc,
+                            Some(screen_dc),
                             source_x,
                             source_y,
                             SRCCOPY,
                         );
-                        ReleaseDC(HWND::default(), screen_dc);
+                        ReleaseDC(None, screen_dc);
                     }
                 }
             }

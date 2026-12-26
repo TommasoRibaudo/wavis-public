@@ -5,7 +5,14 @@
  * Standard WebSocket API works in Tauri webview.
  */
 
-import { fetchWsTicket, isTokenExpired, refreshTokens } from '@features/auth/auth';
+import {
+  fetchWsTicket,
+  isTokenExpired,
+  refreshTokens,
+  WsTicketUnauthorizedError,
+} from '@features/auth/auth';
+import { isTransientFailure } from '@features/auth/auth-gate-model';
+import { emitAuthExpired } from './api';
 import { wsMessageBuffer } from './ws-message-buffer';
 
 // ─── Types ─────────────────────────────────────────────────────────
@@ -98,6 +105,10 @@ export class SignalingClient {
   async connectWithAuth(wsUrl: string): Promise<void> {
     if (await isTokenExpired()) {
       const result = await refreshTokens();
+      if (result.status !== 'success' && !isTransientFailure(result)) {
+        this.endRevokedSession();
+        throw new Error(`Session ended — sign in again (${result.status})`);
+      }
       if (result.status !== 'success') {
         this.setStatus('disconnected');
         // A failure here happens before a WebSocket is ever created, so no
@@ -115,6 +126,16 @@ export class SignalingClient {
     try {
       ticket = await fetchWsTicket();
     } catch (err) {
+      // A 401 here means the server no longer accepts our access token. If a
+      // refresh can't fix that either, the session was revoked: stop instead
+      // of retrying forever.
+      if (err instanceof WsTicketUnauthorizedError) {
+        const refreshed = await refreshTokens();
+        if (refreshed.status !== 'success' && !isTransientFailure(refreshed)) {
+          this.endRevokedSession();
+          throw new Error(`Session ended — sign in again (${refreshed.status})`, { cause: err });
+        }
+      }
       this.setStatus('disconnected');
       // Same reasoning as the refreshTokens() failure above.
       if (!this.intentionalDisconnect) this.scheduleReconnect(wsUrl);
@@ -173,6 +194,16 @@ export class SignalingClient {
     this.ws = null;
     // Don't call setStatus('disconnected') — keep current status until new connection resolves
     await this.connectWithAuth(wsUrl);
+  }
+
+  /**
+   * The server refused our session (revoked, e.g. by refresh-token reuse
+   * detection). Retrying can never succeed, so stop the reconnect chain and
+   * let AuthGate send the user to sign in.
+   */
+  private endRevokedSession(): void {
+    this.disconnect();
+    emitAuthExpired();
   }
 
   disconnect(): void {

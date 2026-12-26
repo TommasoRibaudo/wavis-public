@@ -892,6 +892,44 @@ describe('Windows companion audio toggle state', () => {
     });
   });
 
+  it('fully stops the capture when a share is lost in a reconnect, but keeps audio-only sharing', async () => {
+    resetAll();
+    vi.unstubAllGlobals();
+    vi.stubGlobal('window', { RTCPeerConnection: function MockPeerConnection() {} });
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      mediaDevices: { getUserMedia: vi.fn(), getDisplayMedia: vi.fn() },
+    });
+    await driveToActive();
+    await startCustomShare({
+      mode: 'window',
+      sourceId: 'window-1',
+      sourceName: 'Game',
+      withAudio: false,
+      sourceKind: 'window',
+    });
+    await startCustomShare({
+      mode: 'audio_only',
+      sourceId: 'default-monitor',
+      sourceName: 'System Audio',
+      withAudio: false,
+    });
+    expect(getState().activeVideoShare).not.toBeNull();
+    invokeCalls = [];
+    sentMessages = [];
+
+    (lkConstructorCalls.at(-1) as Record<string, () => void>).onLocalScreenShareLost();
+    await vi.waitFor(() => expect(getState().activeVideoShare).toBeNull());
+
+    expect(lastLkModule!.stopNativeCapture).toHaveBeenCalled();
+    expect(invokeCalls).toContainEqual({ command: 'screen_share_stop', args: undefined });
+    expect(invokeCalls.some((call) => call.command === 'audio_share_stop')).toBe(false);
+    expect(sentMessages.filter((m) => m.type === 'stop-share')).toEqual([
+      { type: 'stop-share', shareType: 'window' },
+    ]);
+    expect(getState().activeAudioShare).not.toBeNull();
+  });
+
   it('does not send stop-share when stopping video for a source change', async () => {
     await startCustomShare({
       mode: 'screen_audio',

@@ -76,7 +76,7 @@ function refreshSucceeded(result: RefreshResult): boolean {
  * a non-transient error). AuthGate listens for this event and navigates to
  * /login immediately, bypassing the scheduled-refresh wait.
  */
-function emitAuthExpired(): void {
+export function emitAuthExpired(): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('wavis:auth-expired'));
   }

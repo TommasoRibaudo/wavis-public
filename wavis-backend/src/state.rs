@@ -125,6 +125,10 @@ pub struct PassthroughPair {
 /// (watch-all + several pop-outs is the legitimate ceiling).
 pub const MAX_VIEWER_IDENTITIES_PER_PEER: usize = 8;
 
+/// How long a freshly issued viewer identity is presumed to be still
+/// connecting. Older identities the SFU does not list belong to closed windows.
+pub const VIEWER_CONNECT_GRACE: Duration = Duration::from_secs(10);
+
 /// Room metadata stored alongside the peer list.
 #[derive(Debug, Clone)]
 pub struct RoomInfo {
@@ -153,9 +157,10 @@ pub struct RoomInfo {
     /// Legacy direct rooms keep this as `None`.
     pub sub_room_state: Option<SubRoomState>,
     /// Hidden viewer identities issued per peer (screen-share viewer windows).
-    /// Maps peer_id → set of LiveKit viewer identities so kick/leave can
-    /// best-effort remove them from the SFU. Never counted toward capacity.
-    pub viewer_identities: HashMap<String, HashSet<String>>,
+    /// Maps peer_id → LiveKit viewer identity → when its token was issued, so
+    /// kick/leave can best-effort remove them from the SFU. Never counted
+    /// toward capacity.
+    pub viewer_identities: HashMap<String, HashMap<String, Instant>>,
 }
 
 impl RoomInfo {
@@ -241,13 +246,30 @@ impl RoomInfo {
             .entry(peer_id.to_string())
             .or_default();
         if let Some(suffix) = identity.rfind("-vw-").map(|i| &identity[i..]) {
-            entries.retain(|existing| !existing.ends_with(suffix));
+            entries.retain(|existing, _| !existing.ends_with(suffix));
         }
         if entries.len() >= MAX_VIEWER_IDENTITIES_PER_PEER {
             return false;
         }
-        entries.insert(identity.to_string());
+        entries.insert(identity.to_string(), Instant::now());
         true
+    }
+
+    /// Forget a peer's viewer identities whose window is closed: not in
+    /// `connected` and issued at least `grace` ago (younger ones may still be
+    /// connecting). Clients do not announce a closed viewer window, so this is
+    /// what frees its slot.
+    pub fn prune_viewer_identities(
+        &mut self,
+        peer_id: &str,
+        connected: &HashSet<String>,
+        grace: Duration,
+    ) {
+        if let Some(entries) = self.viewer_identities.get_mut(peer_id) {
+            entries.retain(|identity, issued_at| {
+                connected.contains(identity) || issued_at.elapsed() < grace
+            });
+        }
     }
 
     /// Remove and return all viewer identities issued for a peer.
@@ -255,7 +277,7 @@ impl RoomInfo {
     pub fn take_viewer_identities(&mut self, peer_id: &str) -> Vec<String> {
         self.viewer_identities
             .remove(peer_id)
-            .map(|set| set.into_iter().collect())
+            .map(|entries| entries.into_keys().collect())
             .unwrap_or_default()
     }
 
@@ -1196,8 +1218,8 @@ mod tests {
         assert!(info.record_viewer_identity("peer1", "peer2-vw-w1"));
         let entries = info.viewer_identities.get("peer1").unwrap();
         assert_eq!(entries.len(), 1);
-        assert!(entries.contains("peer2-vw-w1"));
-        assert!(!entries.contains("peer1-vw-w1"));
+        assert!(entries.contains_key("peer2-vw-w1"));
+        assert!(!entries.contains_key("peer1-vw-w1"));
     }
 
     #[test]
@@ -1216,6 +1238,27 @@ mod tests {
             info.viewer_identities.get("peer1").unwrap().len(),
             MAX_VIEWER_IDENTITIES_PER_PEER,
             "a rejected insert at the cap must not grow the set"
+        );
+    }
+
+    #[test]
+    fn prune_viewer_identities_drops_only_closed_windows() {
+        let mut info = RoomInfo::new_sfu(6, SfuRoomHandle("h".to_string()));
+        info.record_viewer_identity("peer1", "peer1-vw-open");
+        info.record_viewer_identity("peer1", "peer1-vw-closed");
+        info.record_viewer_identity("peer2", "peer2-vw-closed");
+        let connected = HashSet::from(["peer1-vw-open".to_string()]);
+
+        // Within the grace period nothing is dropped: it may be connecting.
+        info.prune_viewer_identities("peer1", &connected, Duration::from_secs(60));
+        assert_eq!(info.viewer_identities["peer1"].len(), 2);
+
+        info.prune_viewer_identities("peer1", &connected, Duration::ZERO);
+        assert_eq!(info.take_viewer_identities("peer1"), vec!["peer1-vw-open"]);
+        assert_eq!(
+            info.viewer_identities["peer2"].len(),
+            1,
+            "other peers must be untouched"
         );
     }
 
@@ -1248,8 +1291,8 @@ mod tests {
 
         let entries = info.viewer_identities.get("peer1").unwrap();
         assert_eq!(entries.len(), 2);
-        assert!(entries.contains("peer1-vw-w1"));
-        assert!(entries.contains("peer1-plain"));
+        assert!(entries.contains_key("peer1-vw-w1"));
+        assert!(entries.contains_key("peer1-plain"));
     }
 
     // --- P1-9: preemptive media-token refresh sweep ---

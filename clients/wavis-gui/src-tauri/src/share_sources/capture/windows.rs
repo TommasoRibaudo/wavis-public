@@ -51,7 +51,8 @@ fn check_graphics_capture_available() -> bool {
 /// Enumerate monitors via Win32 `EnumDisplayMonitors` + `GetMonitorInfoW`.
 fn enumerate_monitors(deadline: std::time::Instant) -> Result<Vec<ShareSource>, String> {
     use std::mem;
-    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, MONITORINFOEXW,
     };
@@ -115,7 +116,7 @@ fn enumerate_monitors(deadline: std::time::Instant) -> Result<Vec<ShareSource>, 
 
     let success = unsafe {
         EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(monitor_callback),
             LPARAM(&mut state as *mut EnumState as isize),
@@ -131,7 +132,8 @@ fn enumerate_monitors(deadline: std::time::Instant) -> Result<Vec<ShareSource>, 
 
 /// Enumerate visible top-level windows via `EnumWindows`.
 fn enumerate_windows(deadline: std::time::Instant) -> Result<Vec<ShareSource>, String> {
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH};
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -278,7 +280,8 @@ fn enumerate_window_audio_sources(
     deadline: std::time::Instant,
 ) -> Result<Vec<ShareSource>, String> {
     use std::collections::HashMap;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH};
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -481,26 +484,26 @@ fn capture_single_frame_windows(source_id: &str) -> Result<Option<(Vec<u8>, u32,
             // PrintWindow(PW_RENDERFULLCONTENT) renders hardware-accelerated content
             // (GPU-rendered UI, embedded video players, DirectX surfaces) that
             // GetWindowDC+BitBlt cannot read, causing those regions to show black.
-            let screen_dc = GetDC(HWND::default());
+            let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
                 crate::debug_eprintln!("[share-thumb] GetDC(NULL) failed (window)");
                 return Ok(None);
             }
 
-            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
             if mem_dc.is_invalid() {
-                ReleaseDC(HWND::default(), screen_dc);
+                ReleaseDC(None, screen_dc);
                 crate::debug_eprintln!("[share-thumb] CreateCompatibleDC failed (window)");
                 return Ok(None);
             }
             let bitmap = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
             if bitmap.is_invalid() {
                 let _ = DeleteDC(mem_dc);
-                ReleaseDC(HWND::default(), screen_dc);
+                ReleaseDC(None, screen_dc);
                 crate::debug_eprintln!("[share-thumb] CreateCompatibleBitmap failed (window)");
                 return Ok(None);
             }
-            let old_bmp = SelectObject(mem_dc, bitmap);
+            let old_bmp = SelectObject(mem_dc, bitmap.into());
             let _ = PrintWindow(
                 hwnd,
                 mem_dc,
@@ -510,9 +513,9 @@ fn capture_single_frame_windows(source_id: &str) -> Result<Option<(Vec<u8>, u32,
             // into any DC when GetDIBits reads its pixel data.
             SelectObject(mem_dc, old_bmp);
             let rgba = read_bitmap_rgba(bitmap, screen_dc, w, h);
-            let _ = DeleteObject(bitmap);
+            let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(mem_dc);
-            ReleaseDC(HWND::default(), screen_dc);
+            ReleaseDC(None, screen_dc);
             crate::debug_eprintln!(
                 "[share-thumb] window capture {}x{}: rgba={}",
                 w,
@@ -557,32 +560,32 @@ fn capture_single_frame_windows(source_id: &str) -> Result<Option<(Vec<u8>, u32,
 
         // GetDC(NULL) returns a DC for the entire virtual screen (all monitors),
         // which is required to BitBlt from secondary monitors at non-zero offsets.
-        let screen_dc = GetDC(HWND::default());
+        let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
             crate::debug_eprintln!("[share-thumb] GetDC(NULL) failed");
             return Ok(None);
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.is_invalid() {
-            ReleaseDC(HWND::default(), screen_dc);
+            ReleaseDC(None, screen_dc);
             crate::debug_eprintln!("[share-thumb] CreateCompatibleDC failed (monitor)");
             return Ok(None);
         }
         let bitmap = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
         if bitmap.is_invalid() {
             let _ = DeleteDC(mem_dc);
-            ReleaseDC(HWND::default(), screen_dc);
+            ReleaseDC(None, screen_dc);
             crate::debug_eprintln!("[share-thumb] CreateCompatibleBitmap failed (monitor)");
             return Ok(None);
         }
-        let old_bmp = SelectObject(mem_dc, bitmap);
+        let old_bmp = SelectObject(mem_dc, bitmap.into());
         let _ = BitBlt(
             mem_dc,
             0,
             0,
             w as i32,
             h as i32,
-            screen_dc,
+            Some(screen_dc),
             mi.rcMonitor.left,
             mi.rcMonitor.top,
             SRCCOPY,
@@ -591,9 +594,9 @@ fn capture_single_frame_windows(source_id: &str) -> Result<Option<(Vec<u8>, u32,
         // into any DC when GetDIBits reads its pixel data.
         SelectObject(mem_dc, old_bmp);
         let rgba = read_bitmap_rgba(bitmap, screen_dc, w, h);
-        let _ = DeleteObject(bitmap);
+        let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND::default(), screen_dc);
+        ReleaseDC(None, screen_dc);
         crate::debug_eprintln!(
             "[share-thumb] monitor capture {}x{}: rgba={}",
             w,
