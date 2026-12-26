@@ -1432,6 +1432,7 @@ pub(crate) async fn dispatch_message(
             };
 
             match handle_viewer_token_request(
+                ctx.app_state.sfu_room_manager.as_ref(),
                 ctx.app_state.room_state.as_ref(),
                 &room_id,
                 requester_id,
