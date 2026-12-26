@@ -6213,40 +6213,126 @@ describe('Reconnect screen share cleanup', () => {
     mod.disconnect();
   });
 
-  it('stops an active screen share when LiveKit starts reconnecting', async () => {
-    resetAll();
-    tauriInvokeCalls = [];
+  describe('active screen share', () => {
+    async function startShareThenDrop() {
+      resetAll();
+      tauriInvokeCalls = [];
+      vi.stubGlobal('navigator', {
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        mediaDevices: createMockMediaDevices(),
+      });
+      const share = attachManagedScreenSharePublisherPeerConnection({ reuseExpected: true });
+      const cbs = createMockCallbacks();
+      const onLost = vi.fn();
+      cbs.onLocalScreenShareLost = onLost;
+      const mod = new LiveKitModule(cbs);
+      await driveToConnected(mod);
+      await mod.startScreenShare();
+      emitRoomEvent('reconnecting');
+      await tick();
 
-    vi.stubGlobal('navigator', {
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      mediaDevices: createMockMediaDevices(),
+      const publications = mockRoom.localParticipant.trackPublications;
+      /** What the SDK does during a restart: drop the old publication… */
+      const sdkUnpublish = () => {
+        publications.delete('local-screen-share');
+        emitRoomEvent('localTrackUnpublished', share.publication, mockRoom.localParticipant);
+      };
+      /** …then publish the same track under a new one. */
+      const sdkRepublish = () => {
+        const republished = { ...share.publication, trackSid: 'republished-share' };
+        publications.set(republished.trackSid, republished);
+        return republished;
+      };
+      const events = () =>
+        cbs.calls.filter((call) => call.method === 'onSystemEvent').map((call) => call.args[0]);
+      const endedCount = () =>
+        cbs.calls.filter((call) => call.method === 'onLocalScreenShareEnded').length;
+      return { ...share, mod, cbs, onLost, sdkUnpublish, sdkRepublish, events, endedCount };
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.stubGlobal('navigator', { userAgent: '', mediaDevices: createMockMediaDevices() });
     });
-    attachManagedScreenSharePublisherPeerConnection({ reuseExpected: true });
 
-    const cbs = createMockCallbacks();
-    const mod = new LiveKitModule(cbs);
-    await driveToConnected(mod);
-    await mod.startScreenShare();
+    it('keeps capturing through a reconnect and adopts the republished track', async () => {
+      const t = await startShareThenDrop();
+      expect(t.mediaStreamTrack.stop).not.toHaveBeenCalled();
+      const native = t.mod as unknown as { nativeCapturePublication: unknown };
+      native.nativeCapturePublication = t.publication;
 
-    expect(mockRoom.localParticipant.getTrackPublication('screen_share')).toBeDefined();
+      t.sdkUnpublish();
+      const republished = t.sdkRepublish();
+      emitRoomEvent('reconnected');
+      await tick();
 
-    emitRoomEvent('reconnecting');
-    await tick();
+      expect(t.endedCount()).toBe(0);
+      expect(t.onLost).not.toHaveBeenCalled();
+      expect(t.mediaStreamTrack.readyState).toBe('live');
+      expect(native.nativeCapturePublication).toBe(republished);
+      expect(t.events()).toContain('Screen share resumed after reconnect');
 
-    expect(mockRoom.localParticipant.getTrackPublication('screen_share')).toBeUndefined();
-    expect(
-      cbs.calls.some(
-        (call) =>
-          call.method === 'onSystemEvent' &&
-          call.args[0] === 'Screen share stopped due to reconnect',
-      ),
-    ).toBe(true);
-    expect(
-      sdkCalls.some((call) => call.method === 'setScreenShareEnabled' && call.args[0] === false),
-    ).toBe(true);
+      // The recovery is over: a real end is reported again.
+      emitRoomEvent('localTrackUnpublished', republished, mockRoom.localParticipant);
+      expect(t.endedCount()).toBe(1);
+      t.mod.disconnect();
+    });
 
-    mod.disconnect();
-    vi.stubGlobal('navigator', { userAgent: '', mediaDevices: createMockMediaDevices() });
+    it('waits for a republish that lands after Reconnected', async () => {
+      const t = await startShareThenDrop();
+      vi.useFakeTimers();
+      t.sdkUnpublish();
+      emitRoomEvent('reconnected');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(t.onLost).not.toHaveBeenCalled();
+
+      t.sdkRepublish();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(t.onLost).not.toHaveBeenCalled();
+      expect(t.events()).toContain('Screen share resumed after reconnect');
+      t.mod.disconnect();
+    });
+
+    it('reports the share as lost when it is never republished', async () => {
+      const t = await startShareThenDrop();
+      vi.useFakeTimers();
+      t.sdkUnpublish();
+      emitRoomEvent('reconnected');
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(t.onLost).toHaveBeenCalledTimes(1);
+      expect(t.events()).toContain('Screen share stopped: it could not resume after the reconnect');
+      t.mod.disconnect();
+    });
+
+    it('reports the share as lost before media disconnects for good', async () => {
+      const t = await startShareThenDrop();
+      t.onLost.mockImplementation(() =>
+        expect(t.cbs.calls.some((call) => call.method === 'onMediaDisconnected')).toBe(false),
+      );
+      t.sdkUnpublish();
+      emitRoomEvent('disconnected');
+
+      expect(t.onLost).toHaveBeenCalledTimes(1);
+      expect(t.cbs.calls.some((call) => call.method === 'onMediaDisconnected')).toBe(true);
+      t.mod.disconnect();
+    });
+
+    it('does not bring back a share the user stopped during the reconnect', async () => {
+      const t = await startShareThenDrop();
+      await t.mod.stopScreenShare();
+      t.sdkRepublish();
+      const endedBefore = t.endedCount();
+      emitRoomEvent('reconnected');
+      await tick();
+
+      expect(mockRoom.localParticipant.getTrackPublication('screen_share')).toBeUndefined();
+      expect(t.mediaStreamTrack.readyState).toBe('ended');
+      expect(t.endedCount()).toBe(endedBefore);
+      expect(t.onLost).not.toHaveBeenCalled();
+      expect(t.events()).not.toContain('Screen share resumed after reconnect');
+      t.mod.disconnect();
+    });
   });
 });
 

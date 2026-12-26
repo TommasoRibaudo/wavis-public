@@ -1300,9 +1300,10 @@ function snapshotPendingWasapiResume(): void {
     return;
   }
 
-  const videoShareAudioEnabled = state.activeVideoShare?.withAudio === true;
-  const audioSourceId =
-    state.activeAudioShare?.sourceId ?? state.activeVideoShare?.audioSourceId ?? null;
+  // A lost video share is being stopped, so its companion audio must not resume.
+  const videoShare = stoppingLostScreenShare ? null : state.activeVideoShare;
+  const videoShareAudioEnabled = videoShare?.withAudio === true;
+  const audioSourceId = state.activeAudioShare?.sourceId ?? videoShare?.audioSourceId ?? null;
   const systemAudioEnabled = state.activeAudioShare !== null || videoShareAudioEnabled;
 
   pendingWasapiResume = {
@@ -1396,6 +1397,8 @@ let preDeafenVolume: number | null = null;
 /** Self mute intent before deafen forced the mic silent. */
 let preDeafenSelfMuted: boolean | null = null;
 let localStopShareSent = false;
+/** True while stopLostScreenShare() is tearing the capture down. */
+let stoppingLostScreenShare = false;
 let localSourceChanging = false;
 let externalShareHelperActive = false;
 /** Generation counters per participant — incremented on each share_started to cancel stale retries. */
@@ -2758,6 +2761,9 @@ function connectMedia(
         client.send({ type: 'stop-share' });
       }
       localStopShareSent = false;
+    },
+    onLocalScreenShareLost: () => {
+      void stopLostScreenShare();
     },
     onParticipantMuteChanged: (identity, isMuted) => {
       const participantId = participantIdForLiveKitIdentity(identity);
@@ -5460,6 +5466,28 @@ export async function stopCustomShare(
     message: `${selfName()} stopped sharing (${target})`,
     participantId: state.selfParticipantId ?? undefined,
   });
+}
+
+/**
+ * The screen share did not survive a media reconnect. Run the same full stop as
+ * the stop button, so the Rust capture ends too, not just the publication.
+ */
+async function stopLostScreenShare(): Promise<void> {
+  if (stoppingLostScreenShare) return;
+  stoppingLostScreenShare = true;
+  try {
+    if (state.activeVideoShare) {
+      await stopCustomShare('video');
+    } else {
+      await stopShare();
+    }
+  } catch (err) {
+    console.error(LOG, 'stopping the lost screen share failed:', err);
+  } finally {
+    // The track is already unpublished, so no unpublish event will reset this.
+    localStopShareSent = false;
+    stoppingLostScreenShare = false;
+  }
 }
 
 /** No-op: share indicator window removed. Stop is accessible from the main room UI. */
