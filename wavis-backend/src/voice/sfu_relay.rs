@@ -29,7 +29,7 @@ use crate::auth::jwt::{
     livekit_identity, sign_livekit_token, sign_livekit_viewer_token, sign_media_token,
 };
 use crate::channel::invite::InviteStore;
-use crate::voice::sfu_bridge::{SfuError, SfuRoomManager};
+use crate::voice::sfu_bridge::{SfuError, SfuRoomHandle, SfuRoomManager};
 
 // Re-export SDP/ICE items so existing `sfu_relay::handle_sfu_offer` paths
 // continue to work while the canonical home is now `domain::sfu_sdp`.
@@ -59,7 +59,7 @@ pub enum TokenMode<'a> {
         ttl_secs: u64,
     },
 }
-use crate::state::{InMemoryRoomState, RoomInfo, RoomType};
+use crate::state::{InMemoryRoomState, RoomInfo, RoomType, VIEWER_CONNECT_GRACE};
 use shared::signaling::{
     MediaTokenPayload, ParticipantInfo, ParticipantJoinedPayload, ParticipantKickedPayload,
     ParticipantLeftPayload, ParticipantMutedPayload, ParticipantUnmutedPayload, RoomStatePayload,
@@ -301,7 +301,10 @@ pub async fn handle_sfu_join(
 /// identity — never from client-supplied data beyond the opaque `window_id`
 /// correlation suffix. Viewers are never added to the participant list, so
 /// capacity enforcement and token refresh are unaffected.
+// One argument over the limit; grouping them would only serve the lint.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_viewer_token_request(
+    bridge: &dyn SfuRoomManager,
     state: &InMemoryRoomState,
     room_id: &str,
     peer_id: &str,
@@ -324,15 +327,15 @@ pub async fn handle_viewer_token_request(
     }
 
     // Viewer tokens only exist for SFU rooms with a live SFU handle.
-    let is_sfu_room = state
+    let Some(sfu_handle) = state
         .get_room_info(room_id)
-        .map(|info| info.room_type == RoomType::Sfu && info.sfu_handle.is_some())
-        .unwrap_or(false);
-    if !is_sfu_room {
+        .filter(|info| info.room_type == RoomType::Sfu)
+        .and_then(|info| info.sfu_handle)
+    else {
         return Err(SfuError::ParticipantError(
             "viewer tokens are only available in SFU rooms".to_string(),
         ));
-    }
+    };
 
     // Same revocation guard as token issuance on join (Req 4.2): a kicked
     // participant must not be able to keep minting viewer tokens.
@@ -369,6 +372,25 @@ pub async fn handle_viewer_token_request(
         recorded = info.record_viewer_identity(peer_id, &identity);
     });
     if !recorded {
+        // Clients never announce a closed viewer window, so ask the SFU which
+        // ones are still connected and free the rest before refusing.
+        match bridge.list_participant_identities(&sfu_handle).await {
+            Ok(connected) => {
+                let connected = connected.into_iter().collect();
+                state.update_room_info(room_id, |info| {
+                    info.prune_viewer_identities(peer_id, &connected, VIEWER_CONNECT_GRACE);
+                    recorded = info.record_viewer_identity(peer_id, &identity);
+                });
+            }
+            Err(e) => tracing::warn!(
+                room_id = %room_id,
+                peer_id = %peer_id,
+                error = %e,
+                "could not list SFU participants to free closed viewer windows"
+            ),
+        }
+    }
+    if !recorded {
         return Err(SfuError::ParticipantError(
             "too many viewer windows".to_string(),
         ));
@@ -383,6 +405,29 @@ pub async fn handle_viewer_token_request(
             identity,
         }),
     )])
+}
+
+/// Best-effort: disconnect every hidden viewer window belonging to `identity`.
+///
+/// `tracked` alone is not enough. An identity pruned as closed can still
+/// connect later with its unexpired token, so also match what the SFU lists.
+async fn remove_hidden_viewers(
+    bridge: &dyn SfuRoomManager,
+    handle: &SfuRoomHandle,
+    identity: &str,
+    mut tracked: Vec<String>,
+) {
+    let prefix = format!("{identity}-vw-");
+    if let Ok(connected) = bridge.list_participant_identities(handle).await {
+        for id in connected {
+            if id.starts_with(&prefix) && !tracked.contains(&id) {
+                tracked.push(id);
+            }
+        }
+    }
+    for viewer_id in &tracked {
+        let _ = bridge.remove_participant(handle, viewer_id).await;
+    }
 }
 
 /// Handle a participant leaving an SFU room.
@@ -418,12 +463,9 @@ pub async fn handle_sfu_leave(
 
     if let Some(ref handle) = sfu_handle {
         // Best-effort: log errors but continue with state cleanup
-        let _ = bridge
-            .remove_participant(handle, livekit_identity(peer_id, user_id.as_deref()))
-            .await;
-        for viewer_id in &viewer_ids {
-            let _ = bridge.remove_participant(handle, viewer_id).await;
-        }
+        let identity = livekit_identity(peer_id, user_id.as_deref());
+        let _ = bridge.remove_participant(handle, identity).await;
+        remove_hidden_viewers(bridge, handle, identity, viewer_ids).await;
     }
 
     // Clean up share state before peer removal (peer must still be in participants)
@@ -532,9 +574,7 @@ pub async fn handle_kick(
         viewer_ids = info.take_viewer_identities(target_id);
     });
     if let Some(ref handle) = sfu_handle {
-        for viewer_id in &viewer_ids {
-            let _ = bridge.remove_participant(handle, viewer_id).await;
-        }
+        remove_hidden_viewers(bridge, handle, &target_identity, viewer_ids).await;
     }
 
     // Remove from state (Req 4.1)
@@ -919,6 +959,7 @@ mod tests {
         join_livekit_room(&bridge, &state, "peer-1").await;
 
         let signals = handle_viewer_token_request(
+            &bridge,
             &state,
             "room-1",
             "peer-1",
@@ -945,7 +986,7 @@ mod tests {
         // Identity is tracked for later cleanup.
         let info = state.get_room_info("room-1").unwrap();
         assert!(
-            info.viewer_identities["peer-1"].contains("user-1-vw-w8f3a2b1c"),
+            info.viewer_identities["peer-1"].contains_key("user-1-vw-w8f3a2b1c"),
             "issued viewer identity must be tracked"
         );
     }
@@ -957,6 +998,7 @@ mod tests {
         join_livekit_room(&bridge, &state, "peer-1").await;
 
         let signals = handle_viewer_token_request(
+            &bridge,
             &state,
             "room-1",
             "peer-1",
@@ -986,6 +1028,7 @@ mod tests {
             .unwrap();
 
         let result = handle_viewer_token_request(
+            &bridge,
             &state,
             "room-1",
             "peer-2",
@@ -1000,10 +1043,12 @@ mod tests {
 
     #[tokio::test]
     async fn viewer_token_rejected_for_p2p_room() {
+        let bridge = MockSfuBridge::new();
         let state = make_state();
         state.create_room("p2p-room".to_string(), RoomInfo::new_p2p());
 
         let result = handle_viewer_token_request(
+            &bridge,
             &state,
             "p2p-room",
             "peer-1",
@@ -1024,6 +1069,7 @@ mod tests {
 
         for bad in ["", "w::1", "w 1", "w#1", &"x".repeat(33)] {
             let result = handle_viewer_token_request(
+                &bridge,
                 &state,
                 "room-1",
                 "peer-1",
@@ -1059,6 +1105,7 @@ mod tests {
         .unwrap();
 
         let result = handle_viewer_token_request(
+            &bridge,
             &state,
             "room-1",
             "peer-1",
@@ -1079,6 +1126,7 @@ mod tests {
 
         for i in 0..crate::state::MAX_VIEWER_IDENTITIES_PER_PEER {
             handle_viewer_token_request(
+                &bridge,
                 &state,
                 "room-1",
                 "peer-1",
@@ -1093,6 +1141,7 @@ mod tests {
 
         // A 9th distinct window is rejected...
         let over_cap = handle_viewer_token_request(
+            &bridge,
             &state,
             "room-1",
             "peer-1",
@@ -1106,6 +1155,7 @@ mod tests {
 
         // ...but re-requesting for an existing window (reconnect) still works.
         handle_viewer_token_request(
+            &bridge,
             &state,
             "room-1",
             "peer-1",
@@ -1118,6 +1168,114 @@ mod tests {
         .expect("same-window re-request must replace, not count twice");
     }
 
+    /// Fill every viewer slot of peer-1 with windows opened a minute ago.
+    async fn fill_viewer_slots(bridge: &MockSfuBridge, state: &InMemoryRoomState) {
+        for i in 0..crate::state::MAX_VIEWER_IDENTITIES_PER_PEER {
+            request_window(bridge, state, &format!("w{i}"))
+                .await
+                .unwrap();
+        }
+        state.update_room_info("room-1", |info| {
+            let opened = Instant::now() - std::time::Duration::from_secs(60);
+            for issued_at in info
+                .viewer_identities
+                .get_mut("peer-1")
+                .unwrap()
+                .values_mut()
+            {
+                *issued_at = opened;
+            }
+        });
+    }
+
+    async fn request_window(
+        bridge: &MockSfuBridge,
+        state: &InMemoryRoomState,
+        window_id: &str,
+    ) -> Result<Vec<OutboundSignal>, SfuError> {
+        handle_viewer_token_request(
+            bridge,
+            state,
+            "room-1",
+            "peer-1",
+            None,
+            window_id,
+            &livekit_token_mode(),
+            "wss://sfu.test",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn closed_viewer_windows_free_their_slots() {
+        let bridge = MockSfuBridge::new();
+        let state = make_state();
+        join_livekit_room(&bridge, &state, "peer-1").await;
+        fill_viewer_slots(&bridge, &state).await;
+
+        // Only w0 is still open.
+        bridge
+            .set_connected_participants(Ok(vec!["peer-1".to_string(), "peer-1-vw-w0".to_string()]));
+        request_window(&bridge, &state, "w-new")
+            .await
+            .expect("closed windows must not block a new one");
+
+        let info = state.get_room_info("room-1").unwrap();
+        let mut held: Vec<_> = info.viewer_identities["peer-1"].keys().cloned().collect();
+        held.sort();
+        assert_eq!(held, ["peer-1-vw-w-new", "peer-1-vw-w0"]);
+    }
+
+    #[tokio::test]
+    async fn viewer_cap_still_holds_for_open_windows_or_unknown_sfu_state() {
+        let bridge = MockSfuBridge::new();
+        let state = make_state();
+        join_livekit_room(&bridge, &state, "peer-1").await;
+        fill_viewer_slots(&bridge, &state).await;
+
+        let all_open = (0..crate::state::MAX_VIEWER_IDENTITIES_PER_PEER)
+            .map(|i| format!("peer-1-vw-w{i}"))
+            .collect();
+        bridge.set_connected_participants(Ok(all_open));
+        assert!(request_window(&bridge, &state, "w-new").await.is_err());
+
+        bridge.set_connected_participants(Err("down".to_string()));
+        assert!(request_window(&bridge, &state, "w-new").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn kick_removes_viewers_that_are_no_longer_tracked() {
+        let bridge = MockSfuBridge::new();
+        let state = make_state();
+        join_livekit_room(&bridge, &state, "peer-1").await;
+        join_livekit_room(&bridge, &state, "peer-2").await;
+        bridge.set_connected_participants(Ok(vec![
+            "peer-2-vw-late".to_string(),
+            "peer-1-vw-other".to_string(),
+        ]));
+
+        handle_kick(
+            &bridge,
+            &state,
+            "room-1",
+            "peer-1",
+            ParticipantRole::Host,
+            "peer-2",
+        )
+        .await
+        .unwrap();
+
+        let removed: Vec<_> = bridge
+            .get_calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                MockSfuCall::RemoveParticipant { participant_id, .. } => Some(participant_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed, ["peer-2", "peer-2-vw-late"]);
+    }
+
     #[tokio::test]
     async fn leave_removes_tracked_viewer_identities_from_sfu() {
         let bridge = MockSfuBridge::new();
@@ -1126,6 +1284,7 @@ mod tests {
 
         for w in ["w1", "w2"] {
             handle_viewer_token_request(
+                &bridge,
                 &state,
                 "room-1",
                 "peer-1",
@@ -1163,6 +1322,7 @@ mod tests {
         join_livekit_room(&bridge, &state, "peer-2").await;
 
         handle_viewer_token_request(
+            &bridge,
             &state,
             "room-1",
             "peer-2",

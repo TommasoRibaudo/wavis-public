@@ -87,6 +87,17 @@ pub trait SfuRoomManager: Send + Sync {
         participant_id: &str,
     ) -> Result<(), SfuError>;
 
+    /// Identities currently connected to the room, hidden viewers included.
+    /// Callers must treat an error as "unknown", never as "nobody".
+    async fn list_participant_identities(
+        &self,
+        _handle: &SfuRoomHandle,
+    ) -> Result<Vec<String>, SfuError> {
+        Err(SfuError::Unavailable(
+            "participant listing not supported".to_string(),
+        ))
+    }
+
     async fn health_check(&self) -> Result<SfuHealth, SfuError>;
 }
 
