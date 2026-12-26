@@ -189,6 +189,10 @@ async function openCameraDevice(deviceId: string | null): Promise<MediaStreamTra
   return track;
 }
 
+/** How long to wait after Reconnected for the SDK to republish the screen share. */
+const SCREEN_SHARE_REPUBLISH_GRACE_MS = 3_000;
+const SCREEN_SHARE_REPUBLISH_POLL_MS = 100;
+
 export const LIVEKIT_ROOM_OPTIONS = {
   adaptiveStream: true,
   // Dynacast pauses simulcast layers no subscriber is currently consuming.
@@ -825,6 +829,12 @@ export interface MediaCallbacks extends Partial<CameraMediaCallbacks> {
   onScreenShareUnsubscribed: (identity: string) => void;
   /** Called when the local screen share track ends (OS dialog stop or unpublish). */
   onLocalScreenShareEnded: () => void;
+  /**
+   * Called when a local screen share could not be carried across a LiveKit
+   * reconnect. The publication is already gone; the owner must stop the
+   * capture source and clear its share state.
+   */
+  onLocalScreenShareLost?: () => void;
   /** Called when a remote participant mutes or unmutes their audio track. */
   onParticipantMuteChanged: (identity: string, isMuted: boolean) => void;
   /** Called to append a system event to the event log. */
@@ -2663,6 +2673,8 @@ export class LiveKitModule {
       // b. Disconnected
       addListener(RoomEvent.Disconnected, () => {
         if (this.disposed) return;
+        // Before onMediaDisconnected: that one tears this module down.
+        this.loseScreenShareOnDisconnect();
         for (const participant of this.room?.remoteParticipants.values() ?? []) {
           this.callbacks.onRemoteParticipantDisconnected?.(participant.identity);
         }
@@ -2680,12 +2692,8 @@ export class LiveKitModule {
       });
 
       addListener(RoomEvent.Reconnecting, () => {
-        if (this.disposed || !this.hasActiveScreenShare()) return;
-        console.log(LOG, `screen share stopped due to LiveKit reconnect — ts: ${Date.now()}`);
-        this.stopScreenShare().catch(() => {
-          this.clearScreenShareRuntimeState();
-        });
-        this.callbacks.onSystemEvent('Screen share stopped due to reconnect');
+        if (this.disposed) return;
+        this.beginScreenShareRecovery();
       });
 
       // d. Reconnected
@@ -2703,6 +2711,8 @@ export class LiveKitModule {
           console.log(LOG, '[audio-output] RoomEvent.Reconnected — re-applying output device');
         void this.applyAudioOutputDevice();
         void this.applyAudioInputDevice();
+        this.rebindWasapiAudioPublication();
+        void this.finishScreenShareRecovery();
       });
 
       // e0. TrackPublished — diagnostic (debug only): log all publications to trace
@@ -3110,6 +3120,9 @@ export class LiveKitModule {
             this.localCameraMediaTrack = null;
           }
           if (publication.source === Track.Source.ScreenShare) {
+            // The SDK unpublishes and republishes every track while it restarts
+            // the session. That is not the end of the share.
+            if (this.screenShareRecovery && this.screenShareRecovery.phase !== 'cancelled') return;
             this.callbacks.onLocalScreenShareEnded();
           }
         },
@@ -3917,8 +3930,120 @@ export class LiveKitModule {
     return pub?.track?.mediaStreamTrack ?? null;
   }
 
-  private hasActiveScreenShare(): boolean {
-    return this.room?.localParticipant.getTrackPublication(Track.Source.ScreenShare) != null;
+  /**
+   * A full LiveKit reconnect started. Keep the capture running: the SDK
+   * republishes local tracks once the session is back, and
+   * finishScreenShareRecovery() checks that it did.
+   */
+  private beginScreenShareRecovery(): void {
+    if (this.screenShareRecovery?.phase === 'pending') return;
+    const track = this.room?.localParticipant.getTrackPublication(Track.Source.ScreenShare)?.track
+      ?.mediaStreamTrack;
+    if (!track) return;
+    this.screenShareRecovery = { track, phase: 'pending' };
+    // Stats and tuning belong to the connection that just dropped.
+    this.clearScreenShareRuntimeState();
+    console.log(LOG, 'screen share kept alive during LiveKit reconnect');
+  }
+
+  /** The user stopped or replaced the share while the reconnect was running. */
+  private cancelScreenShareRecovery(): void {
+    if (this.screenShareRecovery) this.screenShareRecovery.phase = 'cancelled';
+  }
+
+  private async finishScreenShareRecovery(): Promise<void> {
+    const recovery = this.screenShareRecovery;
+    if (!recovery) return;
+
+    const findRepublished = (): LocalTrackPublication | null => {
+      const pub = this.room?.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+      return pub?.track?.mediaStreamTrack === recovery.track ? pub : null;
+    };
+    const isStale = () => this.disposed || this.screenShareRecovery !== recovery;
+
+    // The SDK republishes tracks in parallel and reports Reconnected as soon as
+    // one of them fails, so the share can land slightly later.
+    let publication = findRepublished();
+    const deadline = Date.now() + SCREEN_SHARE_REPUBLISH_GRACE_MS;
+    while (
+      !publication &&
+      recovery.phase === 'pending' &&
+      recovery.track.readyState !== 'ended' &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, SCREEN_SHARE_REPUBLISH_POLL_MS));
+      if (isStale()) return;
+      publication = findRepublished();
+    }
+
+    if (recovery.phase === 'cancelled') {
+      // Stopped mid-republish: drop the copy the SDK may have put back. The stop
+      // was already signaled, so this unpublish must stay silent.
+      if (publication) {
+        recovery.phase = 'discarding';
+        await this.room?.localParticipant.unpublishTrack(recovery.track).catch(() => {});
+      }
+      recovery.track.stop();
+      if (this.screenShareRecovery === recovery) this.screenShareRecovery = null;
+      return;
+    }
+
+    this.screenShareRecovery = null;
+    if (!publication || recovery.track.readyState === 'ended') {
+      this.reportScreenShareLost();
+      return;
+    }
+
+    if (this.nativeCapturePublication) this.nativeCapturePublication = publication;
+    // Belonged to the closed peer connection.
+    this.screenShareTransceiverForReuse = null;
+    this.adaptiveState = {
+      currentTier: 'full',
+      consecutiveLossPolls: 0,
+      consecutiveRecoveryPolls: 0,
+      consecutiveBandwidthPolls: 0,
+      basePreset: this.currentQuality,
+    };
+    this.postPublishRetryTimeout = setTimeout(() => {
+      this.postPublishRetryTimeout = null;
+      this.applyPostPublishTuning();
+    }, 100);
+    this.startScreenShareStatsPolling();
+    this.callbacks.onSystemEvent('Screen share resumed after reconnect');
+  }
+
+  /** LiveKit gave up on the session, so a running share cannot come back. */
+  private loseScreenShareOnDisconnect(): void {
+    const pending = this.screenShareRecovery?.phase === 'pending';
+    this.screenShareRecovery = null;
+    if (pending || this.nativeCapturePublication) this.reportScreenShareLost();
+  }
+
+  private reportScreenShareLost(): void {
+    this.clearScreenShareRuntimeState();
+    console.warn(LOG, 'screen share could not be resumed after LiveKit reconnect');
+    this.callbacks.onSystemEvent('Screen share stopped: it could not resume after the reconnect');
+    this.callbacks.onLocalScreenShareLost?.();
+  }
+
+  /**
+   * After a full reconnect the share-audio track has a new publication on a new
+   * peer connection. Point at those so a later stop frees the right transceiver.
+   */
+  private rebindWasapiAudioPublication(): void {
+    if (!this.wasapiAudioPublication) return;
+    const publication = this.room?.localParticipant.getTrackPublication(
+      Track.Source.ScreenShareAudio,
+    );
+    if (!publication || publication === this.wasapiAudioPublication) return;
+    this.wasapiAudioPublication = publication;
+    const track = publication.track?.mediaStreamTrack;
+    this.wasapiAudioTransceiver =
+      (track &&
+        this.getPublisherPeerConnection()
+          ?.getTransceivers()
+          .find((t) => t.sender.track === track)) ??
+      null;
   }
 
   private clearScreenShareRuntimeState(): void {
@@ -3943,6 +4068,7 @@ export class LiveKitModule {
   ): Promise<void> {
     if (!this.room) return;
 
+    this.cancelScreenShareRecovery();
     this.clearScreenShareRuntimeState();
 
     const publication = this.room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
@@ -4068,6 +4194,7 @@ export class LiveKitModule {
       await this.hardTeardownLocalScreenShare('stop', { stopNativeAudio: true });
       return;
     }
+    this.cancelScreenShareRecovery();
     this.clearScreenShareRuntimeState();
     if (usesNativeScreenShareAudio()) {
       await this.stopWasapiScreenShareAudio();
@@ -6664,6 +6791,11 @@ export class LiveKitModule {
   private nativeCaptureUnlisten: (() => void) | null = null;
   /** The published LocalTrackPublication for the native capture track. */
   private nativeCapturePublication: LocalTrackPublication | null = null;
+  /** Local screen share being carried across a full LiveKit reconnect. */
+  private screenShareRecovery: {
+    track: MediaStreamTrack;
+    phase: 'pending' | 'cancelled' | 'discarding';
+  } | null = null;
   /** DOM-attached canvas used by the captureStream fallback (removed on stop). */
   private nativeCaptureCanvas: HTMLCanvasElement | null = null;
   /**
@@ -8261,6 +8393,7 @@ export class LiveKitModule {
    * stop listening for Tauri events, and clean up the canvas.
    */
   async stopNativeCapture(): Promise<void> {
+    this.cancelScreenShareRecovery();
     const leakSession = this.nativeCaptureLeakSession;
     if (leakSession && leakSession.stopRequestedAtMs === null) {
       leakSession.stopRequestedAtMs = Date.now();
